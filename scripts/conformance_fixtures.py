@@ -55,13 +55,19 @@ import base64
 import hashlib
 import json
 import re
+import runpy
 import shutil
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
 
-COMMITTED = Path("crates/lab-server/tests/fixtures")
+# Keep script execution compatible with Python -I (no current-directory imports).
+_paths = runpy.run_path(str(Path(__file__).resolve().with_name("fixture_paths.py")))
+bounded_directory = _paths["bounded_directory"]
+replace_file = _paths["replace_file"]
+
+COMMITTED = Path(__file__).resolve().parent.parent / "crates/lab-server/tests/fixtures"
 DEFAULT_DNS = ["host.docker.internal", "localhost"]
 # Labels the private scalars are derived from. Changing one changes the fixtures it signs.
 CA_KEY_LABEL = b"OID4VP-security-lab SYNTHETIC conformance CA key v1"
@@ -314,7 +320,14 @@ def main(argv: list[str]) -> int:
         if len(rest) % 2 or len(dns) * 2 != len(rest):
             print(__doc__, file=sys.stderr)
             return 2
-        generate(Path(argv[1]), dns or DEFAULT_DNS)
+        out = bounded_directory(argv[1], additional=COMMITTED)
+        out.mkdir(parents=True, exist_ok=True)
+        # Generate in a fresh private workspace before publishing fixed names.
+        with tempfile.TemporaryDirectory() as tmp:
+            fresh = Path(tmp)
+            generate(fresh, dns or DEFAULT_DNS)
+            for name in [*OUTPUT_FILES, MANIFEST]:
+                replace_file(out, name, (fresh / name).read_bytes())
         return 0
     print(__doc__, file=sys.stderr)
     return 2
