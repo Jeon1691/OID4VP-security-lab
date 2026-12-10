@@ -2,6 +2,8 @@
 """Reproduce the vendored HPKE / JOSE-HPKE fixtures of crates/jose-hpke (IMP-004, IMP-005).
 
 Usage (run with an isolated interpreter, from the repository root):
+Use OS-temporary or evidence/local subdirectories; extraction may also update
+this tool's own dedicated committed fixture directory.
 
     python3 -I scripts/hpke_fixtures.py fetch DOWNLOAD_DIR   # download the pinned sources
     python3 -I scripts/hpke_fixtures.py extract DOWNLOAD_DIR OUT_DIR
@@ -27,13 +29,24 @@ Subsets:
 import hashlib
 import json
 import re
+import runpy
 import sys
 import urllib.request
 from pathlib import Path
 
+# Keep script execution compatible with Python -I (no current-directory imports).
+_paths = runpy.run_path(str(Path(__file__).resolve().with_name("fixture_paths.py")))
+bounded_directory = _paths["bounded_directory"]
+fixture_file = _paths["fixture_file"]
+replace_file = _paths["replace_file"]
+
+VENDORED = Path(__file__).resolve().parent.parent / "crates/jose-hpke/tests/fixtures"
+
 CFRG_COMMIT = "5f503c564da00b0687b3de75f1dfbdfc4079ad31"
 JOSE_TAG_COMMIT = "2fa0c6b2b6d82013aa87a6d83c121de6f2fec3f0"  # tag draft-ietf-jose-hpke-encrypt-22
 
+JOSE_VECTORS_SOURCE = "jose-vectors.json"
+JOSE_JWE_SOURCE = "jwe.js"
 SOURCES = {
     "test-vectors.json": (
         f"https://raw.githubusercontent.com/cfrg/draft-irtf-cfrg-hpke/{CFRG_COMMIT}/test-vectors.json",
@@ -43,11 +56,11 @@ SOURCES = {
         "https://www.rfc-editor.org/rfc/rfc9180.txt",
         "f45a8b7c30231b26d668b1e8168074e5ab514b174d656b67e859895117f1f8f6",
     ),
-    "jose-vectors.json": (
+    JOSE_VECTORS_SOURCE: (
         f"https://raw.githubusercontent.com/ietf-wg-jose/draft-ietf-jose-hpke-encrypt/{JOSE_TAG_COMMIT}/examples/jose-vectors.json",
         "235fade8057e5e114d3e6b6e39c7187509178f148e0518a4117e8a3d3c1c3884",
     ),
-    "jwe.js": (
+    JOSE_JWE_SOURCE: (
         f"https://raw.githubusercontent.com/ietf-wg-jose/draft-ietf-jose-hpke-encrypt/{JOSE_TAG_COMMIT}/scripts/jwe.js",
         "0c14056c28cf35b4c269173bb8af67b4f2accb658b9d4cabd4711cd4babd6eff",
     ),
@@ -77,7 +90,10 @@ def fetch(download_dir):
     download_dir.mkdir(parents=True, exist_ok=False)
     for name, (url, _) in SOURCES.items():
         with urllib.request.urlopen(url) as resp:  # noqa: S310 (pinned https URLs only)
-            (download_dir / name).write_bytes(resp.read())
+            raw = resp.read()
+        if hashlib.sha256(raw).hexdigest() != SOURCES[name][1]:
+            die(f"{name}: download did not match the pinned digest")
+        replace_file(download_dir, name, raw)
     load_sources(download_dir)
     print(f"fetched {len(SOURCES)} files into {download_dir}")
 
@@ -85,7 +101,7 @@ def fetch(download_dir):
 def load_sources(download_dir):
     data = {}
     for name, (_, want) in SOURCES.items():
-        raw = (download_dir / name).read_bytes()
+        raw = fixture_file(download_dir, name).read_bytes()
         got = hashlib.sha256(raw).hexdigest()
         if got != want:
             die(f"{name}: sha256 {got} != pinned {want}")
@@ -150,7 +166,7 @@ def draft_figure(draft_text, caption):
 
 
 def extract_jose(src):
-    vectors = {v["alg"]: v for v in json.loads(src["jose-vectors.json"])}
+    vectors = {v["alg"]: v for v in json.loads(src[JOSE_VECTORS_SOURCE])}
     subset = [vectors[alg] for alg in JOSE_ALGS]
 
     draft = src["draft-ietf-jose-hpke-encrypt-22.txt"].decode("utf-8")
@@ -160,13 +176,13 @@ def extract_jose(src):
     if vectors["HPKE-0"]["jwk"]["d"] not in draft:
         die("draft-22 Figure 1 does not contain the HPKE-0 private key")
 
-    match = re.search(r'const plaintext =\s*"([^"\\]*)";', src["jwe.js"].decode("utf-8"))
+    match = re.search(r'const plaintext =\s*"([^"\\]*)";', src[JOSE_JWE_SOURCE].decode("utf-8"))
     if not match:
         die("could not find the plaintext literal in scripts/jwe.js")
     return {
         "source": {
-            "jose_vectors": SOURCES["jose-vectors.json"][0],
-            "plaintext": SOURCES["jwe.js"][0],
+            "jose_vectors": SOURCES[JOSE_VECTORS_SOURCE][0],
+            "plaintext": SOURCES[JOSE_JWE_SOURCE][0],
             "hpke_info": "empty octet string (jwe.js passes no info; draft-22 §5 default)",
         },
         "plaintext": match.group(1),
@@ -188,16 +204,15 @@ def outputs(download_dir):
 
 def main(argv):
     if len(argv) == 3 and argv[1] == "fetch":
-        fetch(Path(argv[2]))
+        fetch(bounded_directory(argv[2]))
     elif len(argv) == 4 and argv[1] == "extract":
-        out_dir = Path(argv[3])
-        for name, text in outputs(Path(argv[2])).items():
-            (out_dir / name).write_text(text, encoding="ascii")
+        out_dir = bounded_directory(argv[3], additional=VENDORED)
+        for name, text in outputs(bounded_directory(argv[2])).items():
+            replace_file(out_dir, name, text.encode("ascii"))
             print(f"{name} sha256={hashlib.sha256(text.encode()).hexdigest()}")
     elif len(argv) == 3 and argv[1] == "check":
-        vendored = Path(__file__).resolve().parent.parent / "crates/jose-hpke/tests/fixtures"
-        for name, text in outputs(Path(argv[2])).items():
-            if (vendored / name).read_text(encoding="ascii") != text:
+        for name, text in outputs(bounded_directory(argv[2])).items():
+            if fixture_file(VENDORED, name).read_text(encoding="ascii") != text:
                 die(f"{name} differs from the vendored fixture")
         print("vendored fixtures match the pinned sources")
     else:

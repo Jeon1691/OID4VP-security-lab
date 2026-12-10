@@ -2,6 +2,8 @@
 """Reproduce the vendored fixtures of crates/jose-ecdh-es.
 
 Usage (run with an isolated interpreter, from the repository root):
+Use OS-temporary or evidence/local subdirectories; extraction may also update
+this tool's own dedicated committed fixture directory.
 
     python3 -I scripts/ecdh_es_fixtures.py fetch DOWNLOAD_DIR   # download the pinned sources
     python3 -I scripts/ecdh_es_fixtures.py extract DOWNLOAD_DIR OUT_DIR
@@ -32,11 +34,18 @@ import hashlib
 import html
 import json
 import re
+import runpy
 import sys
 import urllib.request
 from pathlib import Path
 
-VENDORED = Path("crates/jose-ecdh-es/tests/fixtures")
+# Keep script execution compatible with Python -I (no current-directory imports).
+_paths = runpy.run_path(str(Path(__file__).resolve().with_name("fixture_paths.py")))
+bounded_directory = _paths["bounded_directory"]
+fixture_file = _paths["fixture_file"]
+replace_file = _paths["replace_file"]
+
+VENDORED = Path(__file__).resolve().parent.parent / "crates/jose-ecdh-es/tests/fixtures"
 
 RFC_FILE = "rfc7518.txt"
 OID4VP_FILE = "openid-4-verifiable-presentations-1_0.html"
@@ -78,7 +87,7 @@ BOB = dict(zip(JWK_MEMBERS, (
 
 
 def read_pinned(download_dir, name):
-    data = (Path(download_dir) / name).read_bytes()
+    data = fixture_file(download_dir, name).read_bytes()
     digest = hashlib.sha256(data).hexdigest()
     if digest != SOURCES[name][1]:
         sys.exit(f"{name}: SHA-256 {digest} != pinned {SOURCES[name][1]}")
@@ -163,18 +172,23 @@ BUILDERS = {RFC_FIXTURE: build_rfc7518, OID4VP_FIXTURE: build_oid4vp}
 
 def main(argv):
     if len(argv) == 3 and argv[1] == "fetch":
-        out = Path(argv[2])
-        out.mkdir(parents=True, exist_ok=True)
+        out = bounded_directory(argv[2])
+        out.mkdir(parents=True, exist_ok=False)
         for name, (url, _) in SOURCES.items():
             with urllib.request.urlopen(url) as response:
-                (out / name).write_bytes(response.read())
-            read_pinned(out, name)
+                raw = response.read()
+            if hashlib.sha256(raw).hexdigest() != SOURCES[name][1]:
+                sys.exit(f"{name}: download did not match the pinned digest")
+            replace_file(out, name, raw)
     elif len(argv) == 4 and argv[1] == "extract":
+        source = bounded_directory(argv[2])
+        out = bounded_directory(argv[3], additional=VENDORED)
         for name, build in BUILDERS.items():
-            (Path(argv[3]) / name).write_text(build(argv[2]))
+            replace_file(out, name, build(source).encode())
     elif len(argv) == 3 and argv[1] == "check":
+        source = bounded_directory(argv[2])
         for name, build in BUILDERS.items():
-            if (VENDORED / name).read_text() != build(argv[2]):
+            if fixture_file(VENDORED, name).read_text() != build(source):
                 sys.exit(f"{VENDORED / name} differs from a fresh extraction")
             print(f"{name}: identical")
     else:
