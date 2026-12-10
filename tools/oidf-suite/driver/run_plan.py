@@ -68,6 +68,9 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[3]
 SUITE_DIR = ROOT / "tools" / "oidf-suite"
+SUITE_CA_FILENAME = "conformance_ca.pem"
+RESULTS_FILENAME = "results.json"
+MANIFEST_FILENAME = "manifest.json"
 FIXTURES = ROOT / "crates" / "lab-server" / "tests" / "fixtures"
 LAB_BIN = ROOT / "target" / "debug" / "lab-server"
 DOCKER = ["docker", "--context", "orbstack"]
@@ -431,7 +434,7 @@ def start_lab(plan: dict, port: int, alias: str, log_path: Path):
         "--issuer-key", str(FIXTURES / "lab_issuer.pub.jwk"),
         "--tls-cert", str(FIXTURES / "conformance_leaf.pem"),
         "--tls-key", str(FIXTURES / "conformance_leaf.key.pem"),
-        "--trust-anchor", str(FIXTURES / "conformance_ca.pem"),
+        "--trust-anchor", str(FIXTURES / SUITE_CA_FILENAME),
         "--public-origin", origin,
         "--bind", f"{LAB_BIND_IP}:{port}",
         "--client-id-prefix", plan["client_id_prefix"],
@@ -662,7 +665,7 @@ def cmd_run(args):
     started = utc_now()
     issuer_jwk = json.loads((FIXTURES / "lab_issuer.jwk").read_text())
     alias = plan["alias_prefix"] + secrets.token_hex(ALIAS_SUFFIX_BYTES)
-    anchor = (FIXTURES / "conformance_ca.pem").read_text()
+    anchor = (FIXTURES / SUITE_CA_FILENAME).read_text()
     config = render_config(plan, alias, issuer_jwk, anchor)
     write_json(out / "config.sanitized.json", config, issuer_jwk)
     variant = json.loads((SUITE_DIR / "config" / f"{plan['template']}.variant.json").read_text())
@@ -679,7 +682,7 @@ def cmd_run(args):
     try:
         proc, lab_cmd = start_lab(plan, args.lab_port, alias, out / "lab-console.log")
         deadline = time.monotonic() + DRIVER_DEADLINE_SECS
-        lab = LabClient(args.lab_port, FIXTURES / "conformance_ca.pem")
+        lab = LabClient(args.lab_port, FIXTURES / SUITE_CA_FILENAME)
         status, _ = lab.request("GET", "/health")
         if status != http.client.OK:
             raise SystemExit("lab /health did not answer 200")
@@ -704,8 +707,8 @@ def cmd_run(args):
         if proc is not None:
             stop_lab(proc)
         local.unlink(missing_ok=True)
-    write_json(out / "results.json", results, issuer_jwk)
-    write_json(out / "manifest.json",
+    write_json(out / RESULTS_FILENAME, results, issuer_jwk)
+    write_json(out / MANIFEST_FILENAME,
                manifest(args.plan, plan, variant, alias, results.get("plan_id"), lab_cmd, started, export_sha,
                         build, tree),
                issuer_jwk)
@@ -723,20 +726,20 @@ def explain(sources: list) -> str:
 
 def cmd_summarize(args):
     run = Path(args.run_dir)
-    plans = {k: json.loads((run / k / "results.json").read_text()) for k in PLANS if (run / k).is_dir()}
-    manifests = {k: json.loads((run / k / "manifest.json").read_text()) for k in plans}
+    plans = {k: json.loads((run / k / RESULTS_FILENAME).read_text()) for k in PLANS if (run / k).is_dir()}
+    manifests = {k: json.loads((run / k / MANIFEST_FILENAME).read_text()) for k in plans}
     commits = {m["lab"]["commit"] for m in manifests.values()}
     if len(commits) != 1:
         raise SystemExit(f"plans ran at different lab commits: {commits}")
-    (run / "results.json").write_text(json.dumps(
+    (run / RESULTS_FILENAME).write_text(json.dumps(
         {k: [{key: m.get(key) for key in ("module", "status", "result", "expected", "as_expected",
                                           "findings", "response_jwe", "lab_test", "log", "screenshot")}
              for m in p["modules"]] for k, p in plans.items()}, indent=1) + "\n")
-    (run / "manifest.json").write_text(json.dumps(
+    (run / MANIFEST_FILENAME).write_text(json.dumps(
         {"lab_commit": commits.pop(), "plans": {k: f"{k}/manifest.json" for k in plans},
          "summarized_with_driver_sha256": sha256_file(Path(__file__).resolve()),
          "files_sha256": {str(p.relative_to(run)): sha256_file(p) for p in sorted(run.rglob("*"))
-                          if p.is_file() and not (p.parent == run and p.name in ("manifest.json", "summary.md"))}},
+                          if p.is_file() and not (p.parent == run and p.name in (MANIFEST_FILENAME, "summary.md"))}},
         indent=1) + "\n")
     depth = "../" * (len(run.resolve().relative_to(ROOT).parts))
     lines = ["# OIDF conformance run: lab conformance mode", "",
