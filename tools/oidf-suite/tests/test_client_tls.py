@@ -84,17 +84,19 @@ class ClientTlsTests(unittest.TestCase):
                     with self.assertRaises(urllib.error.URLError) as wrong_host:
                         opener.open(f"https://127.0.0.1:{port}/done", timeout=3)
                     self.assertIsInstance(wrong_host.exception.reason, ssl.SSLCertVerificationError)
+                    untrusted_opener = module.suite_opener(self.other)
                     with self.assertRaises(urllib.error.URLError) as untrusted:
-                        module.suite_opener(self.other).open(f"https://localhost:{port}/done", timeout=3)
+                        untrusted_opener.open(f"https://localhost:{port}/done", timeout=3)
                     self.assertIsInstance(untrusted.exception.reason, ssl.SSLCertVerificationError)
                     with self.assertRaises(urllib.error.HTTPError) as redirect:
                         opener.open(f"https://localhost:{port}/redirect", timeout=3)
                     self.assertEqual(redirect.exception.code, 302)
 
     def test_standin_error_body_has_explicit_browser_controls(self):
+        opener = self.standin.suite_opener(self.cert)
         with serve_tls(self.cert, self.key, self.standin.Handler, standin=self.standin) as port:
             with self.assertRaises(urllib.error.HTTPError) as result:
-                self.standin.suite_opener(self.cert).open(f"https://localhost:{port}/unknown", timeout=3)
+                opener.open(f"https://localhost:{port}/unknown", timeout=3)
             self.assertEqual(result.exception.code, 404)
             self.assertEqual(result.exception.headers["Content-Type"], "text/plain")
             self.assertEqual(result.exception.headers["X-Content-Type-Options"], "nosniff")

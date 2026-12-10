@@ -25,12 +25,14 @@ import hashlib
 import http.server
 import json
 import os
+import runpy
 import secrets
 import ssl
 import threading
 import time
 import urllib.parse
 import urllib.request
+from pathlib import Path
 
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
@@ -81,25 +83,13 @@ JSON = "application/json"
 REQUEST_OBJECT = "application/oauth-authz-req+jwt"
 
 
-class NoRedirect(urllib.request.HTTPRedirectHandler):
-    """Never transfer suite requests to another endpoint."""
-
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        return None
-
-
-def suite_opener(cafile):
-    context = ssl.create_default_context(cafile=cafile)
-    return urllib.request.build_opener(
-        urllib.request.ProxyHandler({}), urllib.request.HTTPSHandler(context=context), NoRedirect
-    )
+# Load only the adjacent project helper, even under Python's isolated mode.
+_transport = runpy.run_path(str(Path(__file__).resolve().parents[1] / "suite_transport.py"))
+suite_opener = _transport["suite_opener"]
 
 
 def suite_open(request, *, timeout):
-    if SUITE_OPENER is None:
-        raise RuntimeError("Suite TLS trust has not been configured")
-    return SUITE_OPENER.open(request, timeout=timeout)
-
+    return _transport["open_with"](SUITE_OPENER, request, timeout=timeout)
 
 def b64u(data: bytes) -> str:
     return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
@@ -328,6 +318,12 @@ def enc_key_pair():
     return key, {**jwk_pub(key), "kid": secrets.token_urlsafe(KID_BYTES), "alg": "ECDH-ES", "use": "enc"}
 
 
+def prepare_output(out, parser):
+    if os.path.exists(out) and (not os.path.isdir(out) or os.listdir(out)):
+        parser.exit(2, f"--out {out} already exists and is not empty; pick a new run directory\n")
+    os.makedirs(out, exist_ok=True)
+
+
 def main():
     global SUITE_OPENER
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -340,11 +336,7 @@ def main():
     ap.add_argument("modules", nargs="+")
     args = ap.parse_args()
     SUITE_OPENER = suite_opener(args.suite_ca)
-    # Each run gets its own directory, as scripts/bench.sh does: a rerun must not overwrite
-    # results.json or leave stale module logs from an earlier run next to the new ones.
-    if os.path.exists(args.out) and (not os.path.isdir(args.out) or os.listdir(args.out)):
-        ap.exit(2, f"--out {args.out} already exists and is not an empty directory; pick a new run directory\n")
-    os.makedirs(args.out, exist_ok=True)
+    prepare_output(args.out, ap)
 
     haip = args.plan == "haip"
     pki = Pki((MISMATCHED_SAN,) if args.san_mismatch else (HOST_ALIAS, "localhost"))

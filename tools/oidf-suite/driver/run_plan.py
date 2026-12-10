@@ -48,6 +48,7 @@ import hashlib
 import http.client
 import json
 import os
+import runpy
 import platform
 import re
 import secrets
@@ -285,15 +286,13 @@ def suite_api(method: str, path: str, body=None, ctype="application/json"):
     data = None if body is None else (body if isinstance(body, bytes) else json.dumps(body).encode())
     headers = {"Content-Type": ctype} if data is not None else {}
     req = urllib.request.Request(SUITE + path, data=data, method=method, headers=headers)
-    with suite_open(req,
-                                timeout=WAIT_MS / 1000 + CLIENT_TIMEOUT_SLACK_SECS) as resp:
+    with suite_open(req, timeout=WAIT_MS / 1000 + CLIENT_TIMEOUT_SLACK_SECS) as resp:
         text = resp.read().decode()
         return json.loads(text) if text else None
 
 
 def suite_bytes(path: str) -> bytes:
-    with suite_open(SUITE + path,
-                                timeout=WAIT_MS / 1000 + CLIENT_TIMEOUT_SLACK_SECS) as resp:
+    with suite_open(SUITE + path, timeout=WAIT_MS / 1000 + CLIENT_TIMEOUT_SLACK_SECS) as resp:
         return resp.read()
 
 
@@ -578,25 +577,13 @@ def response_jwe_header(log: list):
     return None
 
 
-class NoRedirect(urllib.request.HTTPRedirectHandler):
-    """The authorize GET must be answered by the suite itself: a 3xx is an error, not followed."""
-
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        return None
-
-
-def suite_opener(cafile):
-    context = ssl.create_default_context(cafile=cafile)
-    return urllib.request.build_opener(
-        urllib.request.ProxyHandler({}), urllib.request.HTTPSHandler(context=context), NoRedirect
-    )
+# Load only the adjacent project helper, even under Python's isolated mode.
+_transport = runpy.run_path(str(Path(__file__).resolve().parents[1] / "suite_transport.py"))
+suite_opener = _transport["suite_opener"]
 
 
 def suite_open(request, *, timeout):
-    if SUITE_OPENER is None:
-        raise RuntimeError("Suite TLS trust has not been configured")
-    return SUITE_OPENER.open(request, timeout=timeout)
-
+    return _transport["open_with"](SUITE_OPENER, request, timeout=timeout)
 
 def run_module(module: str, plan_id: str, lab: LabClient, out: Path, issuer_jwk: dict) -> dict:
     short = module.removeprefix(MODULE_PREFIX)
