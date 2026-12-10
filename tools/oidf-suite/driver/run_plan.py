@@ -181,10 +181,8 @@ KNOWN_FINDINGS = {
     "EnsureVerifierFetchedRevocationList": "the lab does not fetch status lists, out of lab scope",
 }
 
-# The suite's nginx serves a throwaway self-signed certificate on host loopback (README §2).
-SUITE_TLS = ssl.create_default_context()
-SUITE_TLS.check_hostname = False
-SUITE_TLS.verify_mode = ssl.CERT_NONE
+# Set from the pinned nginx container’s public certificate before starting a run.
+SUITE_OPENER = None
 
 
 def b64u(data: bytes) -> str:
@@ -287,14 +285,14 @@ def suite_api(method: str, path: str, body=None, ctype="application/json"):
     data = None if body is None else (body if isinstance(body, bytes) else json.dumps(body).encode())
     headers = {"Content-Type": ctype} if data is not None else {}
     req = urllib.request.Request(SUITE + path, data=data, method=method, headers=headers)
-    with urllib.request.urlopen(req, context=SUITE_TLS,
+    with suite_open(req,
                                 timeout=WAIT_MS / 1000 + CLIENT_TIMEOUT_SLACK_SECS) as resp:
         text = resp.read().decode()
         return json.loads(text) if text else None
 
 
 def suite_bytes(path: str) -> bytes:
-    with urllib.request.urlopen(SUITE + path, context=SUITE_TLS,
+    with suite_open(SUITE + path,
                                 timeout=WAIT_MS / 1000 + CLIENT_TIMEOUT_SLACK_SECS) as resp:
         return resp.read()
 
@@ -587,7 +585,17 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-SUITE_NO_REDIRECT = urllib.request.build_opener(urllib.request.HTTPSHandler(context=SUITE_TLS), NoRedirect)
+def suite_opener(cafile):
+    context = ssl.create_default_context(cafile=cafile)
+    return urllib.request.build_opener(
+        urllib.request.ProxyHandler({}), urllib.request.HTTPSHandler(context=context), NoRedirect
+    )
+
+
+def suite_open(request, *, timeout):
+    if SUITE_OPENER is None:
+        raise RuntimeError("Suite TLS trust has not been configured")
+    return SUITE_OPENER.open(request, timeout=timeout)
 
 
 def run_module(module: str, plan_id: str, lab: LabClient, out: Path, issuer_jwk: dict) -> dict:
@@ -610,7 +618,7 @@ def run_module(module: str, plan_id: str, lab: LabClient, out: Path, issuer_jwk:
         record.update(session_id=session["session_id"], client_id=session["client_id"],
                       lab_tls=lab.last_tls)
         started = time.monotonic()
-        with SUITE_NO_REDIRECT.open(authz, timeout=AUTHORIZE_TIMEOUT_SECS) as resp:
+        with suite_open(authz, timeout=AUTHORIZE_TIMEOUT_SECS) as resp:
             if resp.url != authz:
                 raise SystemExit(f"authorize GET ended at {resp.url}, not {authz}")
             record["authorize_status"] = resp.status
@@ -653,6 +661,8 @@ def run_module(module: str, plan_id: str, lab: LabClient, out: Path, issuer_jwk:
 
 
 def cmd_run(args):
+    global SUITE_OPENER
+    SUITE_OPENER = suite_opener(args.suite_ca)
     plan = PLANS[args.plan]
     out = Path(args.out)
     if out.exists() and (not out.is_dir() or any(out.iterdir())):
@@ -792,6 +802,7 @@ def main():
     run = sub.add_parser("run")
     run.add_argument("--plan", choices=sorted(PLANS), required=True)
     run.add_argument("--out", required=True)
+    run.add_argument("--suite-ca", required=True, help="Public TLS trust PEM from the pinned nginx container")
     run.add_argument("--lab-port", type=int, default=DEFAULT_LAB_PORT)
     run.set_defaults(func=cmd_run)
     summarize = sub.add_parser("summarize")

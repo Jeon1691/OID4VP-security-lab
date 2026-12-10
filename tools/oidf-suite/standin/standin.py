@@ -10,7 +10,7 @@ host.docker.internal.
 
 Usage (suite up, see README §2):
   uv run --with cryptography==46.0.3 python -I tools/oidf-suite/standin/standin.py \
-      --plan plain|haip --out OUT_DIR [--san-mismatch] [--reuse-enc-key] [--no-redirect-uri] MODULE...
+      --plan plain|haip --suite-ca PEM --out OUT_DIR [--san-mismatch] [--reuse-enc-key] [--no-redirect-uri] MODULE...
 OUT_DIR must not exist yet (or be empty): every run gets its own directory.
 
 Experiment switches (each makes the stand-in deliberately wrong in one way):
@@ -75,9 +75,30 @@ CONNECTION_TIMEOUT_SECONDS = 10
 # Module-name fragments of the negative modules (answered with 400).
 NEGATIVE = ("invalid", "iat-in", "wrong-vct", "revoked")
 
-CTX = ssl.create_default_context()
-CTX.check_hostname = False
-CTX.verify_mode = ssl.CERT_NONE  # the suite's nginx serves a throwaway self-signed certificate
+SUITE_OPENER = None
+PLAIN_TEXT = "text/plain"
+JSON = "application/json"
+REQUEST_OBJECT = "application/oauth-authz-req+jwt"
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Never transfer suite requests to another endpoint."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def suite_opener(cafile):
+    context = ssl.create_default_context(cafile=cafile)
+    return urllib.request.build_opener(
+        urllib.request.ProxyHandler({}), urllib.request.HTTPSHandler(context=context), NoRedirect
+    )
+
+
+def suite_open(request, *, timeout):
+    if SUITE_OPENER is None:
+        raise RuntimeError("Suite TLS trust has not been configured")
+    return SUITE_OPENER.open(request, timeout=timeout)
 
 
 def b64u(data: bytes) -> str:
@@ -209,11 +230,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
         super().setup()
 
     def log_message(self, *args):
-        pass
+        # Do not emit request paths or data from synthetic credential exchanges.
+        return None
 
     def _send(self, code, body: bytes, ctype):
         self.send_response(code)
         self.send_header("Content-Type", ctype)
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Content-Security-Policy", "default-src 'none'; sandbox")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
@@ -221,19 +245,19 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         sess = SESSIONS.get(self.path.rsplit("/", 1)[-1])
         if not (self.path.startswith("/request/") and sess):
-            self._send(404, b"not found", "text/plain")
+            self._send(404, b"not found", PLAIN_TEXT)
             return
         with LOCK:
             sess["request_fetches"] = sess.get("request_fetches", 0) + 1
             sess["request_fetch_headers"] = dict(self.headers)
-        self._send(200, sess["request_object"].encode(), "application/oauth-authz-req+jwt")
+        self._send(200, sess["request_object"].encode(), REQUEST_OBJECT)
 
     def do_POST(self):
         sid = self.path.rsplit("/", 1)[-1]
         sess = SESSIONS.get(sid)
         raw = self.rfile.read(int(self.headers.get("Content-Length", "0"))).decode()
         if not (self.path.startswith("/response/") and sess):
-            self._send(404, b"not found", "text/plain")
+            self._send(404, b"not found", PLAIN_TEXT)
             return
         form = urllib.parse.parse_qs(raw, keep_blank_values=True)
         cap = {"module": sess["module"], "content_type": self.headers.get("Content-Type"),
@@ -249,19 +273,19 @@ class Handler(http.server.BaseHTTPRequestHandler):
         with LOCK:
             CAPTURES.append(cap)
         if any(t in sess["module"] for t in NEGATIVE):
-            self._send(400, b'{"error":"invalid_request"}', "application/json")
+            self._send(400, b'{"error":"invalid_request"}', JSON)
         elif sess["with_redirect_uri"]:
             body = {"redirect_uri": f"https://{HOST_ALIAS}:{STUB_PORT}/done/{sid}"}
-            self._send(200, json.dumps(body).encode(), "application/json")
+            self._send(200, json.dumps(body).encode(), JSON)
         else:
-            self._send(200, b"{}", "application/json")
+            self._send(200, b"{}", JSON)
 
 
-def api(method, path, body=None, ctype="application/json"):
+def api(method, path, body=None, ctype=JSON):
     data = None if body is None else (body if isinstance(body, bytes) else json.dumps(body).encode())
     headers = {"Content-Type": ctype} if data is not None else {}
     req = urllib.request.Request(SUITE + path, data=data, method=method, headers=headers)
-    with urllib.request.urlopen(req, context=CTX, timeout=WAIT_MS / 1000 + CLIENT_TIMEOUT_SLACK_SECONDS) as r:
+    with suite_open(req, timeout=WAIT_MS / 1000 + CLIENT_TIMEOUT_SLACK_SECONDS) as r:
         txt = r.read().decode()
         return json.loads(txt) if txt else None
 
@@ -305,14 +329,17 @@ def enc_key_pair():
 
 
 def main():
+    global SUITE_OPENER
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--plan", choices=("plain", "haip"), required=True)
     ap.add_argument("--out", required=True)
+    ap.add_argument("--suite-ca", required=True, help="Public TLS trust PEM from the pinned nginx container")
     ap.add_argument("--san-mismatch", action="store_true")
     ap.add_argument("--reuse-enc-key", action="store_true")
     ap.add_argument("--no-redirect-uri", action="store_true")
     ap.add_argument("modules", nargs="+")
     args = ap.parse_args()
+    SUITE_OPENER = suite_opener(args.suite_ca)
     # Each run gets its own directory, as scripts/bench.sh does: a rerun must not overwrite
     # results.json or leave stale module logs from an earlier run next to the new ones.
     if os.path.exists(args.out) and (not os.path.isdir(args.out) or os.listdir(args.out)):
@@ -363,6 +390,8 @@ def main():
         tid = api("POST", "/api/runner?" + urllib.parse.urlencode({"test": module, "plan": plan_id}))["id"]
         wait_state(tid, "WAITING,FINISHED,INTERRUPTED")
         authz = api("GET", f"/api/runner/{tid}")["exposed"]["authorization_endpoint"]
+        if not authz.startswith(SUITE + "/"):
+            raise SystemExit("The suite returned an unexpected authorization origin")
         sid = secrets.token_urlsafe(NONCE_BYTES)
         enc_key, enc_pub = shared_key if args.reuse_enc_key else enc_key_pair()
         state = secrets.token_urlsafe(NONCE_BYTES)
@@ -373,7 +402,7 @@ def main():
         query = urllib.parse.urlencode({"client_id": client_id,
                                         "request_uri": f"https://{HOST_ALIAS}:{STUB_PORT}/request/{sid}"})
         t0 = time.time()
-        with urllib.request.urlopen(f"{authz}?{query}", context=CTX,
+        with suite_open(f"{authz}?{query}",
                                     timeout=WAIT_MS / 1000 + CLIENT_TIMEOUT_SLACK_SECONDS) as r:
             authz_status = r.status
         authz_seconds = round(time.time() - t0, 2)
@@ -381,7 +410,7 @@ def main():
         uploaded = None
         if st == "WAITING" and api("GET", f"/api/runner/{tid}").get("browser", {}).get("uploadsRequired", 0) > 0:
             uploaded = next(e["upload"] for e in api("GET", f"/api/log/{tid}") if "upload" in e)
-            api("POST", f"/api/log/{tid}/images/{uploaded}", f"data:image/png;base64,{PNG_1X1}".encode(), "text/plain")
+            api("POST", f"/api/log/{tid}/images/{uploaded}", f"data:image/png;base64,{PNG_1X1}".encode(), PLAIN_TEXT)
             st = wait_state(tid, "FINISHED,INTERRUPTED")
         info = api("GET", f"/api/info/{tid}")
         log = api("GET", f"/api/log/{tid}")
