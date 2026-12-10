@@ -13,9 +13,9 @@ def bounded_directory(argument, *, additional=None):
         raise ValueError("Parent traversal is not allowed in fixture paths")
     absolute = candidate.absolute()
     resolved = absolute.resolve()
-    # /tmp and /var on macOS have system-defined aliases. Preserve those,
-    # but reject any user-supplied symlink below a trusted scratch root.
-    roots = (Path(tempfile.gettempdir()), Path("/tmp"), REPO / "evidence" / "local")
+    # The platform temporary directory can have a system-defined alias.
+    # Reject any additional symlink below either configured scratch root.
+    roots = (Path(tempfile.gettempdir()), REPO / "evidence" / "local")
     for alias in roots:
         root = alias.resolve()
         for base in (alias, root):
