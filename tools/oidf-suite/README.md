@@ -175,10 +175,10 @@ It verified nothing. Three switches make it wrong on purpose, to see how the sui
 
 ```sh
 uv run --with cryptography==46.0.3 python -I tools/oidf-suite/standin/standin.py \
-    --plan haip --suite-ca "$SUITE_CA" --out "evidence/local/standin/$(date -u +%Y%m%dT%H%M%SZ)" oid4vp-1final-verifier-happy-flow
+    --plan haip --suite-ca "$SUITE_CA" oid4vp-1final-verifier-happy-flow
 ```
 
-`--out` must be a new (or empty) directory; the stand-in refuses to overwrite an earlier run.
+The stand-in creates and prints a fresh private directory under `evidence/local/standin/` on every run.
 Its TLS handshakes run per connection under a 10 s deadline, so a stalled peer cannot block
 the suite's requests.
 

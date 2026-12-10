@@ -10,8 +10,8 @@ host.docker.internal.
 
 Usage (suite up, see README §2):
   uv run --with cryptography==46.0.3 python -I tools/oidf-suite/standin/standin.py \
-      --plan plain|haip --suite-ca PEM --out OUT_DIR [--san-mismatch] [--reuse-enc-key] [--no-redirect-uri] MODULE...
-OUT_DIR must not exist yet (or be empty): every run gets its own directory.
+      --plan plain|haip --suite-ca PEM [--san-mismatch] [--reuse-enc-key] [--no-redirect-uri] MODULE...
+Every run gets a fresh evidence/local/standin directory; the script prints its path.
 
 Experiment switches (each makes the stand-in deliberately wrong in one way):
   --san-mismatch     request-object leaf SAN is DNS:san-mismatch.invalid only (plain plan)
@@ -28,6 +28,7 @@ import os
 import runpy
 import secrets
 import ssl
+import tempfile
 import threading
 import time
 import urllib.parse
@@ -318,17 +319,19 @@ def enc_key_pair():
     return key, {**jwk_pub(key), "kid": secrets.token_urlsafe(KID_BYTES), "alg": "ECDH-ES", "use": "enc"}
 
 
-def prepare_output(out, parser):
-    if os.path.exists(out) and (not os.path.isdir(out) or os.listdir(out)):
-        parser.exit(2, f"--out {out} already exists and is not empty; pick a new run directory\n")
-    os.makedirs(out, exist_ok=True)
+def new_output_directory():
+    # User input cannot select a filesystem destination.
+    base = Path(__file__).resolve().parents[3] / "evidence" / "local" / "standin"
+    if base.resolve() != base:
+        raise SystemExit("The stand-in evidence directory must not use symlinks")
+    base.mkdir(parents=True, exist_ok=True)
+    return Path(tempfile.mkdtemp(prefix="run-", dir=base))
 
 
 def main():
     global SUITE_OPENER
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--plan", choices=("plain", "haip"), required=True)
-    ap.add_argument("--out", required=True)
     ap.add_argument("--suite-ca", required=True, help="Public TLS trust PEM from the pinned nginx container")
     ap.add_argument("--san-mismatch", action="store_true")
     ap.add_argument("--reuse-enc-key", action="store_true")
@@ -336,7 +339,8 @@ def main():
     ap.add_argument("modules", nargs="+")
     args = ap.parse_args()
     SUITE_OPENER = suite_opener(args.suite_ca)
-    prepare_output(args.out, ap)
+    args.out = new_output_directory()
+    print(f"Stand-in evidence directory: {args.out}")
 
     haip = args.plan == "haip"
     pki = Pki((MISMATCHED_SAN,) if args.san_mismatch else (HOST_ALIAS, "localhost"))
@@ -348,7 +352,7 @@ def main():
     cert_path, key_path = os.path.join(tls_dir, "cert.pem"), os.path.join(tls_dir, "key.pem")
     with open(cert_path, "wb") as f:
         f.write(pki.tls.public_bytes(serialization.Encoding.PEM))
-    with open(key_path, "wb") as f:
+    with os.fdopen(os.open(key_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as f:
         f.write(pki.tls_key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
                                           serialization.NoEncryption()))
     sctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
