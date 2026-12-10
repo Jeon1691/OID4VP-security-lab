@@ -118,7 +118,8 @@ LAB_READY_MARKER = "lab-server listening on "
 # Lines the lab prints in conformance mode (crates/lab-server/src/main.rs).
 LAB_EVIDENCE_MARKER = "lab-server evidence: "
 LAB_STATUS_POLICY_MARKER = "lab-server status list policy: "
-LAB_EVIDENCE_RE = re.compile(r"status=(?P<status>\S+) commit=(?P<commit>.+?) rejection=(?P<rejection>.+)$")
+ISSUER_PUBLIC_JWK_NAME = "lab_issuer.pub.jwk"
+MANIFEST_NAME = "manifest.json"
 # The lab prints new evidence every 100 ms; after a module, wait until no new line has arrived
 # for this long (at most LAB_EVIDENCE_MAX_WAIT_SECS) before reading the module's lines, so a late
 # record is not attributed to the next module.
@@ -498,7 +499,7 @@ def start_lab(plan: dict, port: int, alias: str, log_path: Path, suite_tls: Path
     args = [
         str(LAB_BIN), "--mode", "conformance",
         "--signing-key", str(FIXTURES / "conformance_leaf.jwk"),
-        "--issuer-key", str(FIXTURES / "lab_issuer.pub.jwk"),
+        "--issuer-key", str(FIXTURES / ISSUER_PUBLIC_JWK_NAME),
         "--tls-cert", str(FIXTURES / "conformance_leaf.pem"),
         "--tls-key", str(FIXTURES / "conformance_leaf.key.pem"),
         "--trust-anchor", str(FIXTURES / "conformance_ca.pem"),
@@ -511,7 +512,7 @@ def start_lab(plan: dict, port: int, alias: str, log_path: Path, suite_tls: Path
         "--claims", ",".join(DCQL_CLAIMS),
         "--authorization-endpoint", f"{SUITE}/test/a/{alias}/authorize",
         "--status-list-uri-prefix", f"{SUITE}/test/a/{alias}/{STATUS_LIST_SEGMENT}",
-        "--status-list-key", str(FIXTURES / "lab_issuer.pub.jwk"),
+        "--status-list-key", str(FIXTURES / ISSUER_PUBLIC_JWK_NAME),
         "--status-list-tls-cert", str(suite_tls),
     ]
     if plan["redirect"]:
@@ -683,8 +684,15 @@ def lab_evidence(lines: list) -> list:
     """The status outcome, commit and rejection of each `lab-server evidence:` line."""
     parsed = []
     for line in lines:
-        match = LAB_EVIDENCE_RE.search(line)
-        parsed.append(match.groupdict() if match else {"unparsed": line})
+        payload = line.removeprefix(LAB_EVIDENCE_MARKER)
+        if payload.startswith("status="):
+            status, has_commit, remainder = payload.removeprefix("status=").partition(" commit=")
+            commit, has_rejection, rejection = remainder.partition(" rejection=")
+            if (has_commit and has_rejection and status and commit and rejection
+                    and not any(c.isspace() for c in status)):
+                parsed.append({"status": status, "commit": commit, "rejection": rejection})
+                continue
+        parsed.append({"unparsed": line})
     return parsed
 
 
@@ -707,6 +715,64 @@ def lab_check(short: str, record: dict, log: list) -> dict:
     return {"expected": expected, "observed": observed, "ok": ok}
 
 
+def request_authorization(authz: str, record: dict) -> None:
+    started = time.monotonic()
+    try:
+        with SUITE_NO_REDIRECT.open(authz, timeout=AUTHORIZE_TIMEOUT_SECS) as resp:
+            if resp.url != authz:
+                raise SystemExit(f"authorize GET ended at {resp.url}, not {authz}")
+            record["authorize_status"] = resp.status
+    except urllib.error.HTTPError as e:
+        # The suite answers a module it skips (request-uri-method-post without
+        # request_uri_method=post) with a redirect of its own: recorded, never followed.
+        if not HTTP_REDIRECT_MIN <= e.code <= HTTP_REDIRECT_MAX:
+            raise
+        record["authorize_status"] = e.code
+        record["authorize_redirect_not_followed"] = True
+    record["authorize_seconds"] = round(time.monotonic() - started, 2)
+
+
+def complete_waiting_module(module: str, short: str, test_id: str, endpoint: str,
+                            lab: LabClient, out: Path, record: dict) -> str:
+    status, body = lab.request("POST", SESSIONS_PATH)
+    if status != http.client.CREATED:
+        raise SystemExit(f"lab session not created: {status} {body!r}")
+    session = json.loads(body)
+    authz = session["authorization_request"]
+    if not (authz.startswith(endpoint + "?") and endpoint.startswith(SUITE + "/")):
+        raise SystemExit(f"lab authorization_request {authz} is not for {endpoint} on {SUITE}")
+    record.update(session_id=session["session_id"], client_id=session["client_id"],
+                  lab_tls=lab.last_tls)
+    request_authorization(authz, record)
+    state = wait_state(test_id, "WAITING,FINISHED,INTERRUPTED")
+    result_status, result_body = lab.request("GET", session["result_uri"])
+    lab_result = json.loads(result_body) if result_status == http.client.OK else None
+    record["lab_result"] = lab_result
+    runner = suite_api("GET", f"/api/runner/{test_id}")
+    if state == "WAITING" and runner.get("browser", {}).get("uploadsRequired", 0) > 0:
+        placeholder = next(e["upload"] for e in suite_api("GET", f"/api/log/{test_id}") if "upload" in e)
+        text = json.dumps(lab_result, indent=2)
+        lines = [f"OID4VP security lab - conformance mode - result for module {short}",
+                 f"GET https://{LAB_HOST}:{lab.port}/lab/v1/results/<result token> at {utc_now()}",
+                 f"session {session['session_id']}, client_id {session['client_id']}",
+                 "(the lab's own result endpoint for this session, rendered by run_plan.py;"
+                 " synthetic data)", ""] + text.splitlines()
+        png = render_png(lines, "\n".join(lines))
+        if len(png) > MAX_UPLOAD_BYTES:
+            raise SystemExit(f"screenshot for {module} is {len(png)} bytes")
+        (out / "screenshots").mkdir(exist_ok=True)
+        (out / "screenshots" / f"{short}.png").write_bytes(png)
+        data_url = "data:image/png;base64," + base64.b64encode(png).decode()
+        suite_api("POST", f"/api/log/{test_id}/images/{placeholder}", data_url.encode(), "text/plain")
+        record["screenshot"] = f"screenshots/{short}.png"
+        state = wait_state(test_id, "FINISHED,INTERRUPTED")
+    elif state == "WAITING":
+        record["note"] = "module still WAITING without a screenshot request; stopped by the driver"
+        suite_api("DELETE", f"/api/runner/{test_id}")
+        state = wait_state(test_id, "FINISHED,INTERRUPTED")
+    return state
+
+
 def run_module(module: str, plan_id: str, lab: LabClient, out: Path, issuer_jwk: dict,
                lab_lines: dict) -> dict:
     short = module.removeprefix(MODULE_PREFIX)
@@ -720,55 +786,7 @@ def run_module(module: str, plan_id: str, lab: LabClient, out: Path, issuer_jwk:
     if state != "WAITING":
         record["note"] = f"module did not wait for an authorization request (state {state})"
     else:
-        status, body = lab.request("POST", SESSIONS_PATH)
-        if status != http.client.CREATED:
-            raise SystemExit(f"lab session not created: {status} {body!r}")
-        session = json.loads(body)
-        authz = session["authorization_request"]
-        if not (authz.startswith(endpoint + "?") and endpoint.startswith(SUITE + "/")):
-            raise SystemExit(f"lab authorization_request {authz} is not for {endpoint} on {SUITE}")
-        record.update(session_id=session["session_id"], client_id=session["client_id"],
-                      lab_tls=lab.last_tls)
-        started = time.monotonic()
-        try:
-            with SUITE_NO_REDIRECT.open(authz, timeout=AUTHORIZE_TIMEOUT_SECS) as resp:
-                if resp.url != authz:
-                    raise SystemExit(f"authorize GET ended at {resp.url}, not {authz}")
-                record["authorize_status"] = resp.status
-        except urllib.error.HTTPError as e:
-            # The suite answers a module it skips (request-uri-method-post without
-            # request_uri_method=post) with a redirect of its own: recorded, never followed.
-            if not HTTP_REDIRECT_MIN <= e.code <= HTTP_REDIRECT_MAX:
-                raise
-            record["authorize_status"] = e.code
-            record["authorize_redirect_not_followed"] = True
-        record["authorize_seconds"] = round(time.monotonic() - started, 2)
-        state = wait_state(test_id, "WAITING,FINISHED,INTERRUPTED")
-        result_status, result_body = lab.request("GET", session["result_uri"])
-        lab_result = json.loads(result_body) if result_status == http.client.OK else None
-        record["lab_result"] = lab_result
-        runner = suite_api("GET", f"/api/runner/{test_id}")
-        if state == "WAITING" and runner.get("browser", {}).get("uploadsRequired", 0) > 0:
-            placeholder = next(e["upload"] for e in suite_api("GET", f"/api/log/{test_id}") if "upload" in e)
-            text = json.dumps(lab_result, indent=2)
-            lines = [f"OID4VP security lab - conformance mode - result for module {short}",
-                     f"GET https://{LAB_HOST}:{lab.port}/lab/v1/results/<result token> at {utc_now()}",
-                     f"session {session['session_id']}, client_id {session['client_id']}",
-                     "(the lab's own result endpoint for this session, rendered by run_plan.py;"
-                     " synthetic data)", ""] + text.splitlines()
-            png = render_png(lines, "\n".join(lines))
-            if len(png) > MAX_UPLOAD_BYTES:
-                raise SystemExit(f"screenshot for {module} is {len(png)} bytes")
-            (out / "screenshots").mkdir(exist_ok=True)
-            (out / "screenshots" / f"{short}.png").write_bytes(png)
-            data_url = "data:image/png;base64," + base64.b64encode(png).decode()
-            suite_api("POST", f"/api/log/{test_id}/images/{placeholder}", data_url.encode(), "text/plain")
-            record["screenshot"] = f"screenshots/{short}.png"
-            state = wait_state(test_id, "FINISHED,INTERRUPTED")
-        elif state == "WAITING":
-            record["note"] = "module still WAITING without a screenshot request; stopped by the driver"
-            suite_api("DELETE", f"/api/runner/{test_id}")
-            state = wait_state(test_id, "FINISHED,INTERRUPTED")
+        state = complete_waiting_module(module, short, test_id, endpoint, lab, out, record)
     info = suite_api("GET", f"/api/info/{test_id}")
     log = suite_api("GET", f"/api/log/{test_id}")
     write_json(out / "logs" / f"{short}.json", log, issuer_jwk)
@@ -856,11 +874,11 @@ def cmd_run(args):
         "policy_line": lab_lines["status_policy"],
         "uri_prefix": f"{SUITE}/test/a/{alias}/{STATUS_LIST_SEGMENT}",
         "pinned_key": "crates/lab-server/tests/fixtures/lab_issuer.pub.jwk",
-        "pinned_key_sha256": sha256_file(FIXTURES / "lab_issuer.pub.jwk"),
+        "pinned_key_sha256": sha256_file(FIXTURES / ISSUER_PUBLIC_JWK_NAME),
         "suite_tls_certificate": SUITE_TLS_PEM,
         "suite_tls_certificate_sha256": sha256_file(suite_tls),
     }
-    write_json(out / "manifest.json", mani, issuer_jwk)
+    write_json(out / MANIFEST_NAME, mani, issuer_jwk)
     forms = forbidden_forms(issuer_jwk)
     for path in sorted(p for p in out.rglob("*") if p.is_file()):
         assert_clean(path.read_bytes().decode("latin-1"), forms, path)
@@ -876,7 +894,7 @@ def explain(sources: list) -> str:
 def cmd_summarize(args):
     run = Path(args.run_dir)
     plans = {k: json.loads((run / k / "results.json").read_text()) for k in PLANS if (run / k).is_dir()}
-    manifests = {k: json.loads((run / k / "manifest.json").read_text()) for k in plans}
+    manifests = {k: json.loads((run / k / MANIFEST_NAME).read_text()) for k in plans}
     commits = {m["lab"]["commit"] for m in manifests.values()}
     if len(commits) != 1:
         raise SystemExit(f"plans ran at different lab commits: {commits}")
@@ -885,11 +903,11 @@ def cmd_summarize(args):
                                           "lab_check", "findings", "response_jwe", "lab_test", "log",
                                           "screenshot")}
              for m in p["modules"]] for k, p in plans.items()}, indent=1) + "\n")
-    (run / "manifest.json").write_text(json.dumps(
-        {"lab_commit": commits.pop(), "plans": {k: f"{k}/manifest.json" for k in plans},
+    (run / MANIFEST_NAME).write_text(json.dumps(
+        {"lab_commit": commits.pop(), "plans": {k: f"{k}/{MANIFEST_NAME}" for k in plans},
          "summarized_with_driver_sha256": sha256_file(Path(__file__).resolve()),
          "files_sha256": {str(p.relative_to(run)): sha256_file(p) for p in sorted(run.rglob("*"))
-                          if p.is_file() and not (p.parent == run and p.name in ("manifest.json", "summary.md"))}},
+                          if p.is_file() and not (p.parent == run and p.name in (MANIFEST_NAME, "summary.md"))}},
         indent=1) + "\n")
     depth = "../" * (len(run.resolve().relative_to(ROOT).parts))
     lines = ["# OIDF conformance run: lab conformance mode", "",
