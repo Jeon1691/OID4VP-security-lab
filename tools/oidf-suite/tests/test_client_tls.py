@@ -90,18 +90,20 @@ class ClientTlsTests(unittest.TestCase):
                     self.assertIsInstance(untrusted.exception.reason, ssl.SSLCertVerificationError)
                     with self.assertRaises(urllib.error.HTTPError) as redirect:
                         opener.open(f"https://localhost:{port}/redirect", timeout=3)
-                    self.assertEqual(redirect.exception.code, 302)
+                    with redirect.exception as response:
+                        self.assertEqual(response.code, 302)
 
     def test_standin_error_body_has_explicit_browser_controls(self):
         opener = self.standin.suite_opener(self.cert)
         with serve_tls(self.cert, self.key, self.standin.Handler, standin=self.standin) as port:
             with self.assertRaises(urllib.error.HTTPError) as result:
                 opener.open(f"https://localhost:{port}/unknown", timeout=3)
-            self.assertEqual(result.exception.code, 404)
-            self.assertEqual(result.exception.headers["Content-Type"], "text/plain")
-            self.assertEqual(result.exception.headers["X-Content-Type-Options"], "nosniff")
-            self.assertIn("default-src 'none'", result.exception.headers["Content-Security-Policy"])
-            self.assertEqual(result.exception.read(), b"not found")
+            with result.exception as response:
+                self.assertEqual(response.code, 404)
+                self.assertEqual(response.headers["Content-Type"], "text/plain")
+                self.assertEqual(response.headers["X-Content-Type-Options"], "nosniff")
+                self.assertIn("default-src 'none'", response.headers["Content-Security-Policy"])
+                self.assertEqual(response.read(), b"not found")
 
 
 if __name__ == "__main__":
