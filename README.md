@@ -54,6 +54,12 @@ make g0           # upstream reproduction + lab gate + manifest into evidence/g0
 make bench        # G6 benchmark into evidence/g6/<run-id> (not a gate; Redis rows with $REDIS_URL)
 ```
 
+The quality stage also runs the Python fixture, OIDF driver, stand-in and loopback TLS tests.
+Use Python 3.12+ with `cryptography` for the OIDF tests. To keep that dependency isolated,
+set `OIDF_TEST_PYTHON` to the Python executable in a virtual environment with
+`cryptography` installed (the stand-in runbook uses `cryptography==46.0.3`).
+These tests use temporary files and archived results. They do not start the OIDF suite.
+
 The gate fails if zero tests ran. Logs are stripped of absolute paths before they are stored.
 
 ### Lab server

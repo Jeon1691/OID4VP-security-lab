@@ -61,6 +61,8 @@ jobs:
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           "$HOME/.local/bin/actionlint" -version
       - run: scripts/ci_local.sh "$EVIDENCE_DIR" quality
+        env:
+          OIDF_TEST_PYTHON: /usr/bin/python3
       - if: always()
         run: scripts/evidence_manifest.sh "$EVIDENCE_DIR"
       - if: always()

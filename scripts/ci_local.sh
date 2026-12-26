@@ -35,6 +35,11 @@ step() {
   fi
 }
 
+# Keep the local virtual environment path out of step headers in saved evidence.
+oidf_tests() {
+  "${OIDF_TEST_PYTHON:-python3}" -IB -m unittest discover -s tools/oidf-suite/tests -v
+}
+
 stage_quality() {
   step fmt cargo fmt --all -- --check
   step clippy cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
@@ -44,6 +49,9 @@ stage_quality() {
   # Re-derives the synthetic conformance fixtures byte for byte; prints SKIP and passes where
   # OpenSSL is older than 3.4 (e.g. ubuntu-24.04's 3.0) or missing.
   step conformance_fixtures python3 -I scripts/conformance_fixtures.py check
+  step fixture_tests python3 -IB -m unittest discover -s scripts -p 'test_fixture*.py' -v
+  # The stand-in uses cryptography. CI uses Ubuntu's system interpreter and package.
+  step oidf_tests oidf_tests
   step actionlint actionlint
 }
 
@@ -322,6 +330,8 @@ REQUIRED_TESTS=(
   http::tests::bounded_trial_must_try_every_candidate_at_every_position
   http::tests::unique_failures_must_make_exactly_one_attempt
   http::tests::failure_cases_must_carry_their_rejection_reason
+  http::tests::first_case_failure_keeps_the_outcome_before_the_reason_and_attempt_count
+  http::tests::measured_violations_still_count_towards_latency_and_attempts
   http::tests::a_violation_fails_the_row
   http::tests::attempts_mean_counts_only_requests_with_an_evidence_record
   http::tests::burst_without_503_is_not_a_violation
