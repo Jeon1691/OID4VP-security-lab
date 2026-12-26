@@ -129,10 +129,12 @@ def make_cert(subject_cn, key, issuer_cn, issuer_key, ca: bool, sans=()):
          .not_valid_before(now - CERT_BACKDATE)
          .not_valid_after(now + datetime.timedelta(days=CERT_DAYS))
          .add_extension(x509.BasicConstraints(ca=ca, path_length=None), critical=True))
-    usage = dict(digital_signature=not ca, content_commitment=False, key_encipherment=False,
-                 data_encipherment=False, key_agreement=False, key_cert_sign=ca, crl_sign=ca,
-                 encipher_only=False, decipher_only=False)
-    b = b.add_extension(x509.KeyUsage(**usage), critical=True)
+    usage = x509.KeyUsage(
+        digital_signature=not ca, content_commitment=False, key_encipherment=False,
+        data_encipherment=False, key_agreement=False, key_cert_sign=ca, crl_sign=ca,
+        encipher_only=False, decipher_only=False,
+    )
+    b = b.add_extension(usage, critical=True)
     if sans:
         b = b.add_extension(x509.SubjectAlternativeName([x509.DNSName(s) for s in sans]), critical=False)
     return b.sign(issuer_key, hashes.SHA256())
@@ -266,15 +268,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
             CAPTURES.append(cap)
         if any(t in sess["module"] for t in NEGATIVE):
             self._send(400, b'{"error":"invalid_request"}', JSON)
-        elif sess["with_redirect_uri"]:
-            body = {"redirect_uri": f"https://{HOST_ALIAS}:{STUB_PORT}/done/{sid}"}
+        elif sess["redirect_uri"]:
+            body = {"redirect_uri": sess["redirect_uri"]}
             self._send(200, json.dumps(body).encode(), JSON)
         else:
             self._send(200, b"{}", JSON)
 
 
 def api(method, path, body=None, ctype=JSON):
-    data = None if body is None else (body if isinstance(body, bytes) else json.dumps(body).encode())
+    data = body
+    if body is not None and not isinstance(body, bytes):
+        data = json.dumps(body).encode()
     headers = {"Content-Type": ctype} if data is not None else {}
     req = urllib.request.Request(SUITE + path, data=data, method=method, headers=headers)
     with suite_open(req, timeout=WAIT_MS / 1000 + CLIENT_TIMEOUT_SLACK_SECONDS) as r:
@@ -344,6 +348,7 @@ def main():
     print(f"Stand-in evidence directory: {args.out}")
 
     haip = args.plan == "haip"
+    include_redirect = haip and not args.no_redirect_uri
     pki = Pki((MISMATCHED_SAN,) if args.san_mismatch else (HOST_ALIAS, "localhost"))
     client_id = (f"x509_hash:{b64u(hashlib.sha256(pki.leaf_der()).digest())}" if haip
                  else f"x509_san_dns:{HOST_ALIAS}")
@@ -392,8 +397,9 @@ def main():
         sid = secrets.token_urlsafe(NONCE_BYTES)
         enc_key, enc_pub = shared_key if args.reuse_enc_key else enc_key_pair()
         state = secrets.token_urlsafe(NONCE_BYTES)
+        redirect_uri = f"https://{HOST_ALIAS}:{STUB_PORT}/done/{sid}" if include_redirect else None
         SESSIONS[sid] = {"module": module, "enc_key": enc_key, "state": state,
-                         "with_redirect_uri": haip and not args.no_redirect_uri,
+                         "redirect_uri": redirect_uri,
                          "request_object": request_object(pki, sid, secrets.token_urlsafe(NONCE_BYTES),
                                                           state, enc_pub, client_id)}
         query = urllib.parse.urlencode({"client_id": client_id,

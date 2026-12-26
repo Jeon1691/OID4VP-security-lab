@@ -3,7 +3,7 @@
 
 Usage (repository root, suite stack up per tools/oidf-suite/README.md §2):
 
-    python3 -I tools/oidf-suite/driver/run_plan.py run --plan c3|c4 --out OUT_DIR
+    python3 -I tools/oidf-suite/driver/run_plan.py run --plan c3|c4 --out OUT_DIR --suite-ca CA_PEM
     python3 -I tools/oidf-suite/driver/run_plan.py summarize RUN_DIR   # RUN_DIR/{c3,c4} -> RUN_DIR
 
 `run` does, in order (README §5e):
@@ -208,22 +208,22 @@ def utc_now() -> str:
 # --- PNG rendering (stdlib only) ---------------------------------------------------------------
 
 # Classic 5x7 bitmap font for ASCII 0x20-0x7E, one byte per column, bit 0 = top row.
-FONT_5X7 = bytes.fromhex(
-    "0000000000" "00005f0000" "0007000700" "147f147f14" "242a7f2a12" "2313086462" "3649552250"
-    "0005030000" "001c224100" "0041221c00" "082a1c2a08" "08083e0808" "0050300000" "0808080808"
-    "0060600000" "2010080402" "3e5149453e" "00427f4000" "4261514946" "2141454b31" "1814127f10"
-    "2745454539" "3c4a494930" "0171090503" "3649494936" "064949291e" "0036360000" "0056360000"
-    "0008142241" "1414141414" "4122140800" "0201510906" "324979413e" "7e1111117e" "7f49494936"
-    "3e41414122" "7f4141221c" "7f49494941" "7f09090101" "3e41415132" "7f0808087f" "00417f4100"
-    "2040413f01" "7f08142241" "7f40404040" "7f0204027f" "7f0408107f" "3e4141413e" "7f09090906"
-    "3e4151215e" "7f09192946" "4649494931" "01017f0101" "3f4040403f" "1f2040201f" "7f2018207f"
-    "6314081463" "0304780403" "6151494543" "00007f4141" "0204081020" "41417f0000" "0402010204"
-    "4040404040" "0001020400" "2054545478" "7f48444438" "3844444420" "384444487f" "3854545418"
-    "087e090102" "081454543c" "7f08040478" "00447d4000" "2040443d00" "007f102844" "00417f4000"
-    "7c04180478" "7c08040478" "3844444438" "7c14141408" "081414187c" "7c08040408" "4854545420"
-    "043f444020" "3c4040207c" "1c2040201c" "3c4030403c" "4428102844" "0c5050503c" "4464544c44"
-    "0008364100" "00007f0000" "0041360800" "0201020402"
-)
+FONT_5X7 = bytes.fromhex("""
+    0000000000 00005f0000 0007000700 147f147f14 242a7f2a12 2313086462 3649552250
+    0005030000 001c224100 0041221c00 082a1c2a08 08083e0808 0050300000 0808080808
+    0060600000 2010080402 3e5149453e 00427f4000 4261514946 2141454b31 1814127f10
+    2745454539 3c4a494930 0171090503 3649494936 064949291e 0036360000 0056360000
+    0008142241 1414141414 4122140800 0201510906 324979413e 7e1111117e 7f49494936
+    3e41414122 7f4141221c 7f49494941 7f09090101 3e41415132 7f0808087f 00417f4100
+    2040413f01 7f08142241 7f40404040 7f0204027f 7f0408107f 3e4141413e 7f09090906
+    3e4151215e 7f09192946 4649494931 01017f0101 3f4040403f 1f2040201f 7f2018207f
+    6314081463 0304780403 6151494543 00007f4141 0204081020 41417f0000 0402010204
+    4040404040 0001020400 2054545478 7f48444438 3844444420 384444487f 3854545418
+    087e090102 081454543c 7f08040478 00447d4000 2040443d00 007f102844 00417f4000
+    7c04180478 7c08040478 3844444438 7c14141408 081414187c 7c08040408 4854545420
+    043f444020 3c4040207c 1c2040201c 3c4030403c 4428102844 0c5050503c 4464544c44
+    0008364100 00007f0000 0041360800 0201020402
+""")
 GLYPH_COLUMNS = 5
 GLYPH_ROWS = 7
 FIRST_GLYPH = 0x20
@@ -255,6 +255,17 @@ def png_chunk(kind: bytes, data: bytes) -> bytes:
     return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
 
 
+def draw_glyph(pixels: list, row: int, col: int, char: str) -> None:
+    start = (ord(char) - FIRST_GLYPH) * GLYPH_COLUMNS
+    for gx, bits in enumerate(FONT_5X7[start:start + GLYPH_COLUMNS]):
+        for gy in range(GLYPH_ROWS):
+            if bits >> gy & 1:
+                x0 = (MARGIN + col * CELL_WIDTH + gx) * SCALE
+                y0 = (MARGIN + row * CELL_HEIGHT + gy) * SCALE
+                for dy in range(SCALE):
+                    pixels[y0 + dy][x0:x0 + SCALE] = bytes([INK]) * SCALE
+
+
 def render_png(lines: list, text_chunk: str) -> bytes:
     """Grayscale PNG of `lines` in the 5x7 font, plus the full text as a PNG iTXt chunk."""
     wrapped = []
@@ -267,14 +278,7 @@ def render_png(lines: list, text_chunk: str) -> bytes:
     pixels = [bytearray([PAPER]) * width for _ in range(height)]
     for row, line in enumerate(wrapped):
         for col, char in enumerate(line):
-            glyph = FONT_5X7[(ord(char) - FIRST_GLYPH) * GLYPH_COLUMNS:][:GLYPH_COLUMNS]
-            for gx, bits in enumerate(glyph):
-                for gy in range(GLYPH_ROWS):
-                    if bits >> gy & 1:
-                        x0 = (MARGIN + col * CELL_WIDTH + gx) * SCALE
-                        y0 = (MARGIN + row * CELL_HEIGHT + gy) * SCALE
-                        for dy in range(SCALE):
-                            pixels[y0 + dy][x0:x0 + SCALE] = bytes([INK]) * SCALE
+            draw_glyph(pixels, row, col, char)
     raw = b"".join(PNG_FILTER_NONE + bytes(r) for r in pixels)
     depth, colour = PNG_GRAYSCALE_8BIT
     header = struct.pack(">IIBBBBB", width, height, depth, colour, *PNG_COMPRESSION_FILTER_INTERLACE)
@@ -286,7 +290,9 @@ def render_png(lines: list, text_chunk: str) -> bytes:
 # --- HTTP ---------------------------------------------------------------------------------------
 
 def suite_api(method: str, path: str, body=None, ctype="application/json"):
-    data = None if body is None else (body if isinstance(body, bytes) else json.dumps(body).encode())
+    data = body
+    if body is not None and not isinstance(body, bytes):
+        data = json.dumps(body).encode()
     headers = {"Content-Type": ctype} if data is not None else {}
     req = urllib.request.Request(SUITE + path, data=data, method=method, headers=headers)
     with suite_open(req, timeout=WAIT_MS / 1000 + CLIENT_TIMEOUT_SLACK_SECS) as resp:
@@ -565,18 +571,26 @@ def findings(log: list) -> list:
             for e in log if e.get("result") in ("FAILURE", "WARNING")]
 
 
+def jwe_header_fields(value):
+    if not (isinstance(value, str) and value.count(".") == JWE_COMPACT_DOTS
+            and value.startswith(JSON_OBJECT_B64U_PREFIX)):
+        return None
+    try:
+        header = json.loads(b64u_dec(value.split(".")[0]))
+    except ValueError:
+        return None
+    if "enc" in header and "epk" in header:
+        return {k: header[k] for k in ("alg", "enc", "kid") if k in header}
+    return None
+
+
 def response_jwe_header(log: list):
     """The protected header of the suite's encrypted response, if its log shows it."""
     for entry in log:
         for value in entry.values():
-            if (isinstance(value, str) and value.count(".") == JWE_COMPACT_DOTS
-                    and value.startswith(JSON_OBJECT_B64U_PREFIX)):
-                try:
-                    header = json.loads(b64u_dec(value.split(".")[0]))
-                except ValueError:
-                    continue
-                if "enc" in header and "epk" in header:
-                    return {k: header[k] for k in ("alg", "enc", "kid") if k in header}
+            header = jwe_header_fields(value)
+            if header is not None:
+                return header
     return None
 
 
@@ -588,6 +602,57 @@ suite_opener = _transport["suite_opener"]
 def suite_open(request, *, timeout):
     return _transport["open_with"](SUITE_OPENER, request, timeout=timeout)
 
+
+def request_authorization(authz: str, record: dict) -> None:
+    started = time.monotonic()
+    with suite_open(authz, timeout=AUTHORIZE_TIMEOUT_SECS) as resp:
+        if resp.url != authz:
+            raise SystemExit(f"authorize GET ended at {resp.url}, not {authz}")
+        record["authorize_status"] = resp.status
+    record["authorize_seconds"] = round(time.monotonic() - started, 2)
+
+
+def complete_waiting_module(module: str, short: str, test_id: str, endpoint: str,
+                            lab: LabClient, out: Path, record: dict):
+    status, body = lab.request("POST", SESSIONS_PATH)
+    if status != http.client.CREATED:
+        raise SystemExit(f"lab session not created: {status} {body!r}")
+    session = json.loads(body)
+    authz = session["authorization_request"]
+    if not (authz.startswith(endpoint + "?") and endpoint.startswith(SUITE + "/")):
+        raise SystemExit(f"lab authorization_request {authz} is not for {endpoint} on {SUITE}")
+    record.update(session_id=session["session_id"], client_id=session["client_id"],
+                  lab_tls=lab.last_tls)
+    request_authorization(authz, record)
+    state = wait_state(test_id, "WAITING,FINISHED,INTERRUPTED")
+    result_status, result_body = lab.request("GET", session["result_uri"])
+    lab_result = json.loads(result_body) if result_status == http.client.OK else None
+    record["lab_result"] = lab_result
+    runner = suite_api("GET", f"/api/runner/{test_id}")
+    if state == "WAITING" and runner.get("browser", {}).get("uploadsRequired", 0) > 0:
+        placeholder = next(e["upload"] for e in suite_api("GET", f"/api/log/{test_id}") if "upload" in e)
+        text = json.dumps(lab_result, indent=2)
+        lines = [f"OID4VP security lab - conformance mode - result for module {short}",
+                 f"GET https://{LAB_HOST}:{lab.port}/lab/v1/results/<result token> at {utc_now()}",
+                 f"session {session['session_id']}, client_id {session['client_id']}",
+                 "(the lab's own result endpoint for this session, rendered by run_plan.py;"
+                 " synthetic data)", ""] + text.splitlines()
+        png = render_png(lines, "\n".join(lines))
+        if len(png) > MAX_UPLOAD_BYTES:
+            raise SystemExit(f"screenshot for {module} is {len(png)} bytes")
+        (out / "screenshots").mkdir(exist_ok=True)
+        (out / "screenshots" / f"{short}.png").write_bytes(png)
+        data_url = "data:image/png;base64," + base64.b64encode(png).decode()
+        suite_api("POST", f"/api/log/{test_id}/images/{placeholder}", data_url.encode(), "text/plain")
+        record["screenshot"] = f"screenshots/{short}.png"
+        state = wait_state(test_id, "FINISHED,INTERRUPTED")
+    elif state == "WAITING":
+        record["note"] = "module still WAITING without a screenshot request; stopped by the driver"
+        suite_api("DELETE", f"/api/runner/{test_id}")
+        state = wait_state(test_id, "FINISHED,INTERRUPTED")
+    return state
+
+
 def run_module(module: str, plan_id: str, lab: LabClient, out: Path, issuer_jwk: dict) -> dict:
     short = module.removeprefix(MODULE_PREFIX)
     test_id = suite_api("POST", "/api/runner?" + urllib.parse.urlencode({"test": module, "plan": plan_id}))["id"]
@@ -598,47 +663,7 @@ def run_module(module: str, plan_id: str, lab: LabClient, out: Path, issuer_jwk:
     if state != "WAITING":
         record["note"] = f"module did not wait for an authorization request (state {state})"
     else:
-        status, body = lab.request("POST", SESSIONS_PATH)
-        if status != http.client.CREATED:
-            raise SystemExit(f"lab session not created: {status} {body!r}")
-        session = json.loads(body)
-        authz = session["authorization_request"]
-        if not (authz.startswith(endpoint + "?") and endpoint.startswith(SUITE + "/")):
-            raise SystemExit(f"lab authorization_request {authz} is not for {endpoint} on {SUITE}")
-        record.update(session_id=session["session_id"], client_id=session["client_id"],
-                      lab_tls=lab.last_tls)
-        started = time.monotonic()
-        with suite_open(authz, timeout=AUTHORIZE_TIMEOUT_SECS) as resp:
-            if resp.url != authz:
-                raise SystemExit(f"authorize GET ended at {resp.url}, not {authz}")
-            record["authorize_status"] = resp.status
-        record["authorize_seconds"] = round(time.monotonic() - started, 2)
-        state = wait_state(test_id, "WAITING,FINISHED,INTERRUPTED")
-        result_status, result_body = lab.request("GET", session["result_uri"])
-        lab_result = json.loads(result_body) if result_status == http.client.OK else None
-        record["lab_result"] = lab_result
-        runner = suite_api("GET", f"/api/runner/{test_id}")
-        if state == "WAITING" and runner.get("browser", {}).get("uploadsRequired", 0) > 0:
-            placeholder = next(e["upload"] for e in suite_api("GET", f"/api/log/{test_id}") if "upload" in e)
-            text = json.dumps(lab_result, indent=2)
-            lines = [f"OID4VP security lab - conformance mode - result for module {short}",
-                     f"GET https://{LAB_HOST}:{lab.port}/lab/v1/results/<result token> at {utc_now()}",
-                     f"session {session['session_id']}, client_id {session['client_id']}",
-                     "(the lab's own result endpoint for this session, rendered by run_plan.py;"
-                     " synthetic data)", ""] + text.splitlines()
-            png = render_png(lines, "\n".join(lines))
-            if len(png) > MAX_UPLOAD_BYTES:
-                raise SystemExit(f"screenshot for {module} is {len(png)} bytes")
-            (out / "screenshots").mkdir(exist_ok=True)
-            (out / "screenshots" / f"{short}.png").write_bytes(png)
-            data_url = "data:image/png;base64," + base64.b64encode(png).decode()
-            suite_api("POST", f"/api/log/{test_id}/images/{placeholder}", data_url.encode(), "text/plain")
-            record["screenshot"] = f"screenshots/{short}.png"
-            state = wait_state(test_id, "FINISHED,INTERRUPTED")
-        elif state == "WAITING":
-            record["note"] = "module still WAITING without a screenshot request; stopped by the driver"
-            suite_api("DELETE", f"/api/runner/{test_id}")
-            state = wait_state(test_id, "FINISHED,INTERRUPTED")
+        state = complete_waiting_module(module, short, test_id, endpoint, lab, out, record)
     info = suite_api("GET", f"/api/info/{test_id}")
     log = suite_api("GET", f"/api/log/{test_id}")
     write_json(out / "logs" / f"{short}.json", log, issuer_jwk)
@@ -724,6 +749,25 @@ def explain(sources: list) -> str:
     return ", ".join(f"{s} ({KNOWN_FINDINGS[s]})" if s in KNOWN_FINDINGS else s for s in sources)
 
 
+def module_summary_row(key: str, m: dict, depth: str) -> str:
+    short = m["module"].removeprefix(MODULE_PREFIX)
+    reason = ""
+    if m["result"] != "PASSED":
+        reason = EXPECTED_NOTES.get(m["result"], "") if m["as_expected"] else "UNEXPECTED"
+        warn = sorted({f["src"] for f in m["findings"] if f["result"] == "WARNING"})
+        fail = sorted({f["src"] for f in m["findings"] if f["result"] == "FAILURE"})
+        if fail:
+            reason += f"; FAILURE: {explain(fail)}"
+        if warn:
+            reason += f"; WARNING: {explain(warn)}"
+    test = m.get("lab_test")
+    if test and short == "happy-flow" and key == "c4":
+        test = {"file": CONF, "test": HAPPY_FLOW_C4_TEST}
+    link = f"[`{test['test']}`]({depth}{test['file']})" if test else "none"
+    return (f"| [{short}]({key}/{m['log']}) | {m['status']} | {m['result']} | "
+            f"{m['expected']} | {reason.strip('; ')} | {link} |")
+
+
 def cmd_summarize(args):
     run = Path(args.run_dir)
     plans = {k: json.loads((run / k / RESULTS_FILENAME).read_text()) for k in PLANS if (run / k).is_dir()}
@@ -757,22 +801,7 @@ def cmd_summarize(args):
                   "| Module | Status | Result | Expected | Reason (non-PASSED) | Lab test |",
                   "| --- | --- | --- | --- | --- | --- |"]
         for m in plan["modules"]:
-            short = m["module"].removeprefix(MODULE_PREFIX)
-            reason = ""
-            if m["result"] != "PASSED":
-                reason = EXPECTED_NOTES.get(m["result"], "") if m["as_expected"] else "UNEXPECTED"
-                warn = sorted({f["src"] for f in m["findings"] if f["result"] == "WARNING"})
-                fail = sorted({f["src"] for f in m["findings"] if f["result"] == "FAILURE"})
-                if fail:
-                    reason += f"; FAILURE: {explain(fail)}"
-                if warn:
-                    reason += f"; WARNING: {explain(warn)}"
-            test = m.get("lab_test")
-            if test and short == "happy-flow" and key == "c4":
-                test = {"file": CONF, "test": HAPPY_FLOW_C4_TEST}
-            link = f"[`{test['test']}`]({depth}{test['file']})" if test else "none"
-            lines.append(f"| [{short}]({key}/{m['log']}) | {m['status']} | {m['result']} | "
-                         f"{m['expected']} | {reason.strip('; ')} | {link} |")
+            lines.append(module_summary_row(key, m, depth))
         jwes = [m["response_jwe"] for m in plan["modules"] if m.get("response_jwe")]
         algs = sorted({f"{j.get('alg')} / {j.get('enc')}" for j in jwes})
         kids = {j.get("kid") for j in jwes}

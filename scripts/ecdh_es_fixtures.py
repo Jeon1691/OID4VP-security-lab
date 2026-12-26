@@ -170,16 +170,19 @@ def build_oid4vp(download_dir):
 BUILDERS = {RFC_FIXTURE: build_rfc7518, OID4VP_FIXTURE: build_oid4vp}
 
 
+def fetch(download_dir):
+    download_dir.mkdir(parents=True, exist_ok=False)
+    for name, (url, digest) in SOURCES.items():
+        with urllib.request.urlopen(url) as response:
+            raw = response.read()
+        if hashlib.sha256(raw).hexdigest() != digest:
+            sys.exit(f"{name}: download did not match the pinned digest")
+        replace_file(download_dir, name, raw)
+
+
 def main(argv):
     if len(argv) == 3 and argv[1] == "fetch":
-        out = bounded_directory(argv[2])
-        out.mkdir(parents=True, exist_ok=False)
-        for name, (url, _) in SOURCES.items():
-            with urllib.request.urlopen(url) as response:
-                raw = response.read()
-            if hashlib.sha256(raw).hexdigest() != SOURCES[name][1]:
-                sys.exit(f"{name}: download did not match the pinned digest")
-            replace_file(out, name, raw)
+        fetch(bounded_directory(argv[2]))
     elif len(argv) == 4 and argv[1] == "extract":
         source = bounded_directory(argv[2])
         out = bounded_directory(argv[3], additional=VENDORED)
