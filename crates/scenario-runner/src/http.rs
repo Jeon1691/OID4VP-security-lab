@@ -453,68 +453,50 @@ fn check(strategy: Strategy, n: usize, case: Case, sample: &Sample) -> Result<()
     let full = strategy.max_attempts(n);
     let decrypt_failed = record.crypto_result == CryptoResult::NoneOpened
         && record.rejection == Some(Rejection::Decrypt);
+    let refused = sample.status == BAD_REQUEST && !committed;
+    // Keep the first violation for each case: outcome, rejection reason, then attempt count.
     match case {
-        Case::Valid(_) => {
-            if sample.status != OK || !committed {
-                fail("valid response not committed")
-            } else if attempts != full {
-                fail("valid response must try every candidate (1 unique, N bounded)")
-            } else {
-                Ok(())
-            }
+        Case::Valid(_) if sample.status != OK || !committed => fail("valid response not committed"),
+        Case::Valid(_) if attempts != full => {
+            fail("valid response must try every candidate (1 unique, N bounded)")
         }
-        Case::InvalidCiphertext => {
-            if sample.status != BAD_REQUEST || committed {
-                fail("invalid response accepted")
-            } else if !decrypt_failed {
-                fail("tampered ciphertext must fail decryption for every candidate")
-            } else if attempts != full {
-                fail("invalid response must try every candidate")
-            } else {
-                Ok(())
-            }
+        Case::InvalidCiphertext if !refused => fail("invalid response accepted"),
+        Case::InvalidCiphertext if !decrypt_failed => {
+            fail("tampered ciphertext must fail decryption for every candidate")
         }
-        Case::WrongNonce => {
-            if sample.status != BAD_REQUEST || committed {
-                fail("wrong-nonce response accepted")
-            } else if !matches!(record.validation_result, ValidationResult::Failed(_))
-                || !matches!(record.rejection, Some(Rejection::Validation(_)))
+        Case::InvalidCiphertext if attempts != full => {
+            fail("invalid response must try every candidate")
+        }
+        Case::WrongNonce if !refused => fail("wrong-nonce response accepted"),
+        Case::WrongNonce
+            if !matches!(record.validation_result, ValidationResult::Failed(_))
+                || !matches!(record.rejection, Some(Rejection::Validation(_))) =>
+        {
+            fail("wrong KB-JWT nonce must open and then fail validation")
+        }
+        Case::WrongNonce if attempts != full => {
+            fail("wrong-nonce response must try every candidate")
+        }
+        Case::Replay if !refused => fail("replay accepted"),
+        Case::Replay => match strategy {
+            Strategy::UniqueUri | Strategy::UniqueKid
+                if attempts != 0 || !matches!(record.rejection, Some(Rejection::Resolve(_))) =>
             {
-                fail("wrong KB-JWT nonce must open and then fail validation")
-            } else if attempts != full {
-                fail("wrong-nonce response must try every candidate")
-            } else {
-                Ok(())
+                fail("unique-strategy replay must be refused at resolve, before any attempt")
             }
-        }
-        Case::Replay => {
-            if sample.status != BAD_REQUEST || committed {
-                return fail("replay accepted");
+            Strategy::BoundedTrial { .. } if !decrypt_failed || attempts != n => {
+                fail("bounded-trial replay must try the N pending sessions and open none")
             }
-            match strategy {
-                Strategy::UniqueUri | Strategy::UniqueKid
-                    if attempts != 0
-                        || !matches!(record.rejection, Some(Rejection::Resolve(_))) =>
-                {
-                    fail("unique-strategy replay must be refused at resolve, before any attempt")
-                }
-                Strategy::BoundedTrial { .. } if !decrypt_failed || attempts != n => {
-                    fail("bounded-trial replay must try the N pending sessions and open none")
-                }
-                _ => Ok(()),
-            }
-        }
-        Case::Admission => {
+            _ => Ok(()),
+        },
+        Case::Admission
             if sample.status != UNSUPPORTED_MEDIA_TYPE
                 || attempts != 0
-                || !matches!(record.rejection, Some(Rejection::Admission(_)))
-            {
-                fail("admission rejection must precede any attempt")
-            } else {
-                Ok(())
-            }
+                || !matches!(record.rejection, Some(Rejection::Admission(_))) =>
+        {
+            fail("admission rejection must precede any attempt")
         }
-        Case::OverBudget => {
+        Case::OverBudget
             if sample.status != BAD_REQUEST
                 || attempts != 0
                 || !matches!(
@@ -522,13 +504,15 @@ fn check(strategy: Strategy, n: usize, case: Case, sample: &Sample) -> Result<()
                     Some(Rejection::Resolve(
                         ResolveError::CandidateBudgetExceeded { .. }
                     ))
-                )
-            {
-                fail("over-budget request must be refused with zero attempts")
-            } else {
-                Ok(())
-            }
+                ) =>
+        {
+            fail("over-budget request must be refused with zero attempts")
         }
+        Case::Valid(_)
+        | Case::InvalidCiphertext
+        | Case::WrongNonce
+        | Case::Admission
+        | Case::OverBudget => Ok(()),
     }
 }
 
@@ -603,6 +587,14 @@ impl Acc {
             self.warm_up_violations += 1;
             self.keep_first(&format!("warm-up: {note}"));
         }
+    }
+
+    /// Count every measured request, including one that violated its case invariant.
+    fn add_checked(&mut self, sample: &Sample, verdict: Result<(), String>) {
+        if let Err(note) = verdict {
+            self.violation(note);
+        }
+        self.add(sample);
     }
 
     fn add(&mut self, sample: &Sample) {
@@ -779,10 +771,7 @@ async fn block(
                         let verdict = check(strategy, n, case, &sample);
                         let acc = &mut accs[i];
                         if measured {
-                            if let Err(e) = verdict {
-                                acc.violation(e);
-                            }
-                            acc.add(&sample);
+                            acc.add_checked(&sample, verdict);
                         } else {
                             acc.warm_up(1, verdict.err().into_iter().collect());
                         }
@@ -810,10 +799,7 @@ async fn block(
                 let before = Usage::sample();
                 for _ in 0..params.iterations {
                     let sample = lab.run(case, &mut pool, n).await?;
-                    if let Err(e) = check(strategy, n, case, &sample) {
-                        acc.violation(e);
-                    }
-                    acc.add(&sample);
+                    acc.add_checked(&sample, check(strategy, n, case, &sample));
                 }
                 let cpu = cpu_since(before);
                 let busy = acc.busy;
@@ -1353,6 +1339,25 @@ mod tests {
     }
 
     #[test]
+    fn first_case_failure_keeps_the_outcome_before_the_reason_and_attempt_count() {
+        let case = Case::WrongNonce;
+        let wrong_status = sample(OK, Some(none_opened(1)));
+        let wrong_reason = sample(BAD_REQUEST, Some(none_opened(1)));
+        assert_eq!(
+            check(BOUNDED, N, case, &wrong_status).unwrap_err(),
+            format!(
+                "wrong-nonce response accepted: status 200, attempts 1, N {N}, rejection Some(Decrypt)"
+            )
+        );
+        assert_eq!(
+            check(BOUNDED, N, case, &wrong_reason).unwrap_err(),
+            format!(
+                "wrong KB-JWT nonce must open and then fail validation: status 400, attempts 1, N {N}, rejection Some(Decrypt)"
+            )
+        );
+    }
+
+    #[test]
     fn bounded_trial_must_try_every_candidate_at_every_position() {
         for position in [Position::First, Position::Middle] {
             assert!(!passes(BOUNDED, Case::Valid(position), OK, committed(1)));
@@ -1465,6 +1470,24 @@ mod tests {
             detail.contains("first: warm-up: no evidence record"),
             "{detail}"
         );
+    }
+
+    #[test]
+    fn measured_violations_still_count_towards_latency_and_attempts() {
+        let case = Case::Valid(Position::Last);
+        let mut acc = Acc::new();
+        acc.warm_up(2, Vec::new());
+        for attempts in [N, N - 1] {
+            let measured = sample(OK, Some(committed(attempts)));
+            acc.add_checked(&measured, check(BOUNDED, N, case, &measured));
+        }
+        assert_eq!(acc.requests, 2);
+        assert_eq!(acc.violations, 1);
+        assert_eq!(acc.latency.len(), 2);
+        assert_eq!(acc.trial.len(), 2);
+        assert_eq!(acc.busy, Duration::from_millis(2));
+        assert_eq!(acc.attempts_min, u(N - 1));
+        assert_eq!(acc.attempts_max, u(N));
     }
 
     #[test]
