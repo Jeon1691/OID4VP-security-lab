@@ -2,6 +2,8 @@
 """Reproduce the SYNTHETIC conformance-mode X.509 fixtures of crates/lab-server.
 
 Usage (run with an isolated interpreter, from the repository root):
+Use OS-temporary or evidence/local subdirectories; extraction may also update
+this tool's own dedicated committed fixture directory.
 
     python3 -I scripts/conformance_fixtures.py generate OUT_DIR [--dns NAME ...]
     python3 -I scripts/conformance_fixtures.py check      # regenerate and diff the committed set
@@ -68,6 +70,7 @@ bounded_directory = _paths["bounded_directory"]
 replace_file = _paths["replace_file"]
 
 COMMITTED = Path(__file__).resolve().parent.parent / "crates/lab-server/tests/fixtures"
+LEAF_CERT = "conformance_leaf.pem"
 DEFAULT_DNS = ["host.docker.internal", "localhost"]
 # Labels the private scalars are derived from. Changing one changes the fixtures it signs.
 CA_KEY_LABEL = b"OID4VP-security-lab SYNTHETIC conformance CA key v1"
@@ -109,7 +112,7 @@ LEAF_NOT_AFTER = "20311101000000Z"
 VERIFY_AT_UNIX = "1800000000"
 OUTPUT_FILES = [
     "conformance_ca.pem",
-    "conformance_leaf.pem",
+    LEAF_CERT,
     "conformance_leaf.key.pem",
     "conformance_leaf.jwk",
     "conformance_wildcard_leaf.pem",
@@ -243,7 +246,7 @@ def generate(out: Path, dns: list[str]) -> None:
         csr = tmp / "leaf.csr"
         openssl("req", "-new", "-config", str(cnf), "-key", str(leaf_key), "-subj",
                 f"{LEAF_ORG}/CN={dns[0]}", "-out", str(csr))
-        issue_leaf(cnf, csr, ca, ca_key, LEAF_SERIAL, "v3_leaf", out / "conformance_leaf.pem")
+        issue_leaf(cnf, csr, ca, ca_key, LEAF_SERIAL, "v3_leaf", out / LEAF_CERT)
         issue_leaf(cnf, csr, ca, ca_key, WILDCARD_LEAF_SERIAL, "v3_wildcard_leaf",
                    out / "conformance_wildcard_leaf.pem")
         foreign_key = tmp / "foreign_ca.key.pem"
@@ -267,7 +270,7 @@ def generate(out: Path, dns: list[str]) -> None:
         json.dumps(private_jwk(point, LEAF_KEY_LABEL), indent=2) + "\n")
     (out / "status_signer.jwk").write_text(
         json.dumps(private_jwk(signer_point, STATUS_SIGNER_KEY_LABEL), indent=2) + "\n")
-    leaf_der = der_of_pem(out / "conformance_leaf.pem")
+    leaf_der = der_of_pem(out / LEAF_CERT)
     manifest = {
         "synthetic": "Lab-only test material. The private keys follow from public labels in "
                      "scripts/conformance_fixtures.py; never trust this CA anywhere else.",
@@ -322,7 +325,7 @@ def main(argv: list[str]) -> int:
             return 2
         out = bounded_directory(argv[1], additional=COMMITTED)
         out.mkdir(parents=True, exist_ok=True)
-        # Generate in a fresh private workspace before publishing fixed names.
+        # OpenSSL writes only into a private workspace; publish fixed names atomically.
         with tempfile.TemporaryDirectory() as tmp:
             fresh = Path(tmp)
             generate(fresh, dns or DEFAULT_DNS)

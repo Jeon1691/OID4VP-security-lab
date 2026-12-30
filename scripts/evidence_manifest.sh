@@ -14,7 +14,14 @@ OUT="${1:-evidence/local}"
 [[ "$OUT" = /* ]] || OUT="$ROOT/$OUT"
 mkdir -p "$OUT"
 
-sha256() { if command -v sha256sum >/dev/null; then sha256sum "$1"; else shasum -a 256 "$1"; fi | awk '{print $1}'; }
+sha256() {
+    local file="$1"
+    if command -v sha256sum >/dev/null; then
+        sha256sum "$file"
+    else
+        shasum -a 256 "$file"
+    fi | awk '{print $1}'
+}
 
 export M_OUT="$OUT"
 M_SPRUCE_SHA="$(sed -n 's/^openid4vp = .*rev = "\([0-9a-f]*\)".*/\1/p' Cargo.toml)"

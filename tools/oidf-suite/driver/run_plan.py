@@ -58,6 +58,7 @@ import hashlib
 import http.client
 import json
 import os
+import runpy
 import platform
 import re
 import secrets
@@ -78,6 +79,9 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[3]
 SUITE_DIR = ROOT / "tools" / "oidf-suite"
+SUITE_CA_FILENAME = "conformance_ca.pem"
+RESULTS_FILENAME = "results.json"
+MANIFEST_FILENAME = "manifest.json"
 FIXTURES = ROOT / "crates" / "lab-server" / "tests" / "fixtures"
 LAB_BIN = ROOT / "target" / "debug" / "lab-server"
 DOCKER = ["docker", "--context", "orbstack"]
@@ -119,7 +123,6 @@ LAB_READY_MARKER = "lab-server listening on "
 LAB_EVIDENCE_MARKER = "lab-server evidence: "
 LAB_STATUS_POLICY_MARKER = "lab-server status list policy: "
 ISSUER_PUBLIC_JWK_NAME = "lab_issuer.pub.jwk"
-MANIFEST_NAME = "manifest.json"
 # The lab prints new evidence every 100 ms; after a module, wait until no new line has arrived
 # for this long (at most LAB_EVIDENCE_MAX_WAIT_SECS) before reading the module's lines, so a late
 # record is not attributed to the next module.
@@ -247,10 +250,8 @@ KNOWN_FINDINGS = {
     "EnsureVerifierFetchedRevocationList": "the lab did not fetch the status list",
 }
 
-# The suite's nginx serves a throwaway self-signed certificate on host loopback (README §2).
-SUITE_TLS = ssl.create_default_context()
-SUITE_TLS.check_hostname = False
-SUITE_TLS.verify_mode = ssl.CERT_NONE
+# Set from the pinned nginx container’s public certificate before starting a run.
+SUITE_OPENER = None
 
 
 def b64u(data: bytes) -> str:
@@ -353,15 +354,13 @@ def suite_api(method: str, path: str, body=None, ctype="application/json"):
     data = None if body is None else (body if isinstance(body, bytes) else json.dumps(body).encode())
     headers = {"Content-Type": ctype} if data is not None else {}
     req = urllib.request.Request(SUITE + path, data=data, method=method, headers=headers)
-    with urllib.request.urlopen(req, context=SUITE_TLS,
-                                timeout=WAIT_MS / 1000 + CLIENT_TIMEOUT_SLACK_SECS) as resp:
+    with suite_open(req, timeout=WAIT_MS / 1000 + CLIENT_TIMEOUT_SLACK_SECS) as resp:
         text = resp.read().decode()
         return json.loads(text) if text else None
 
 
 def suite_bytes(path: str) -> bytes:
-    with urllib.request.urlopen(SUITE + path, context=SUITE_TLS,
-                                timeout=WAIT_MS / 1000 + CLIENT_TIMEOUT_SLACK_SECS) as resp:
+    with suite_open(SUITE + path, timeout=WAIT_MS / 1000 + CLIENT_TIMEOUT_SLACK_SECS) as resp:
         return resp.read()
 
 
@@ -502,7 +501,7 @@ def start_lab(plan: dict, port: int, alias: str, log_path: Path, suite_tls: Path
         "--issuer-key", str(FIXTURES / ISSUER_PUBLIC_JWK_NAME),
         "--tls-cert", str(FIXTURES / "conformance_leaf.pem"),
         "--tls-key", str(FIXTURES / "conformance_leaf.key.pem"),
-        "--trust-anchor", str(FIXTURES / "conformance_ca.pem"),
+        "--trust-anchor", str(FIXTURES / SUITE_CA_FILENAME),
         "--public-origin", origin,
         "--bind", f"{LAB_BIND_IP}:{port}",
         "--client-id-prefix", plan["client_id_prefix"],
@@ -656,20 +655,17 @@ def response_jwe_header(log: list):
     return None
 
 
-# 3xx (RFC 9110 §15.4): the authorize GET's redirects are recorded and never followed.
+# 3xx responses are recorded and never followed.
 HTTP_REDIRECT_MIN = 300
 HTTP_REDIRECT_MAX = 399
 
-
-class NoRedirect(urllib.request.HTTPRedirectHandler):
-    """The authorize GET must be answered by the suite itself: a 3xx is an error, not followed."""
-
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        return None
+# Load only the adjacent project helper, even under Python's isolated mode.
+_transport = runpy.run_path(str(Path(__file__).resolve().parents[1] / "suite_transport.py"))
+suite_opener = _transport["suite_opener"]
 
 
-SUITE_NO_REDIRECT = urllib.request.build_opener(urllib.request.HTTPSHandler(context=SUITE_TLS), NoRedirect)
-
+def suite_open(request, *, timeout):
+    return _transport["open_with"](SUITE_OPENER, request, timeout=timeout)
 
 def settle_evidence(lab_lines: dict):
     """Waits until the lab's evidence lines stop growing (LAB_EVIDENCE_SETTLE_SECS of quiet)."""
@@ -718,7 +714,7 @@ def lab_check(short: str, record: dict, log: list) -> dict:
 def request_authorization(authz: str, record: dict) -> None:
     started = time.monotonic()
     try:
-        with SUITE_NO_REDIRECT.open(authz, timeout=AUTHORIZE_TIMEOUT_SECS) as resp:
+        with suite_open(authz, timeout=AUTHORIZE_TIMEOUT_SECS) as resp:
             if resp.url != authz:
                 raise SystemExit(f"authorize GET ended at {resp.url}, not {authz}")
             record["authorize_status"] = resp.status
@@ -805,6 +801,8 @@ def run_module(module: str, plan_id: str, lab: LabClient, out: Path, issuer_jwk:
 
 
 def cmd_run(args):
+    global SUITE_OPENER
+    SUITE_OPENER = suite_opener(args.suite_ca)
     plan = PLANS[args.plan]
     out = Path(args.out)
     if out.exists() and (not out.is_dir() or any(out.iterdir())):
@@ -817,7 +815,7 @@ def cmd_run(args):
     started = utc_now()
     issuer_jwk = json.loads((FIXTURES / "lab_issuer.jwk").read_text())
     alias = plan["alias_prefix"] + secrets.token_hex(ALIAS_SUFFIX_BYTES)
-    anchor = (FIXTURES / "conformance_ca.pem").read_text()
+    anchor = (FIXTURES / SUITE_CA_FILENAME).read_text()
     config = render_config(plan, alias, issuer_jwk, anchor)
     write_json(out / "config.sanitized.json", config, issuer_jwk)
     variant = json.loads((SUITE_DIR / "config" / f"{plan['template']}.variant.json").read_text())
@@ -828,10 +826,9 @@ def cmd_run(args):
     with os.fdopen(fd, "w") as f:
         f.write(json.dumps(config, indent=1) + "\n")
 
-    # The suite nginx's certificate (public; self-signed CN=localhost, no SAN), read from host
-    # loopback now and pinned by the lab for its status list fetches during this run.
+    # Use the same explicitly trusted nginx PEM for lab status-list fetches.
     suite_tls = out / SUITE_TLS_PEM
-    suite_tls.write_text(ssl.get_server_certificate((SUITE_HOST, SUITE_PORT), timeout=LAB_TIMEOUT_SECS))
+    suite_tls.write_bytes(Path(args.suite_ca).read_bytes())
     results = {"plan": plan["plan_name"], "variant": variant, "alias": alias, "modules": []}
     export_sha = None
     proc = None
@@ -839,7 +836,7 @@ def cmd_run(args):
     try:
         proc, lab_cmd, lab_lines = start_lab(plan, args.lab_port, alias, out / "lab-console.log", suite_tls)
         deadline = time.monotonic() + DRIVER_DEADLINE_SECS
-        lab = LabClient(args.lab_port, FIXTURES / "conformance_ca.pem")
+        lab = LabClient(args.lab_port, FIXTURES / SUITE_CA_FILENAME)
         status, _ = lab.request("GET", "/health")
         if status != http.client.OK:
             raise SystemExit("lab /health did not answer 200")
@@ -867,7 +864,7 @@ def cmd_run(args):
             stop_lab(proc)
         local.unlink(missing_ok=True)
     results["lab_status_policy"] = lab_lines["status_policy"]
-    write_json(out / "results.json", results, issuer_jwk)
+    write_json(out / RESULTS_FILENAME, results, issuer_jwk)
     mani = manifest(args.plan, plan, variant, alias, results.get("plan_id"), lab_cmd, started, export_sha,
                     build, tree)
     mani["lab"]["status_list"] = {
@@ -878,7 +875,7 @@ def cmd_run(args):
         "suite_tls_certificate": SUITE_TLS_PEM,
         "suite_tls_certificate_sha256": sha256_file(suite_tls),
     }
-    write_json(out / MANIFEST_NAME, mani, issuer_jwk)
+    write_json(out / MANIFEST_FILENAME, mani, issuer_jwk)
     forms = forbidden_forms(issuer_jwk)
     for path in sorted(p for p in out.rglob("*") if p.is_file()):
         assert_clean(path.read_bytes().decode("latin-1"), forms, path)
@@ -893,21 +890,21 @@ def explain(sources: list) -> str:
 
 def cmd_summarize(args):
     run = Path(args.run_dir)
-    plans = {k: json.loads((run / k / "results.json").read_text()) for k in PLANS if (run / k).is_dir()}
-    manifests = {k: json.loads((run / k / MANIFEST_NAME).read_text()) for k in plans}
+    plans = {k: json.loads((run / k / RESULTS_FILENAME).read_text()) for k in PLANS if (run / k).is_dir()}
+    manifests = {k: json.loads((run / k / MANIFEST_FILENAME).read_text()) for k in plans}
     commits = {m["lab"]["commit"] for m in manifests.values()}
     if len(commits) != 1:
         raise SystemExit(f"plans ran at different lab commits: {commits}")
-    (run / "results.json").write_text(json.dumps(
+    (run / RESULTS_FILENAME).write_text(json.dumps(
         {k: [{key: m.get(key) for key in ("module", "status", "result", "expected", "as_expected",
                                           "lab_check", "findings", "response_jwe", "lab_test", "log",
                                           "screenshot")}
              for m in p["modules"]] for k, p in plans.items()}, indent=1) + "\n")
-    (run / MANIFEST_NAME).write_text(json.dumps(
-        {"lab_commit": commits.pop(), "plans": {k: f"{k}/{MANIFEST_NAME}" for k in plans},
+    (run / MANIFEST_FILENAME).write_text(json.dumps(
+        {"lab_commit": commits.pop(), "plans": {k: f"{k}/{MANIFEST_FILENAME}" for k in plans},
          "summarized_with_driver_sha256": sha256_file(Path(__file__).resolve()),
          "files_sha256": {str(p.relative_to(run)): sha256_file(p) for p in sorted(run.rglob("*"))
-                          if p.is_file() and not (p.parent == run and p.name in (MANIFEST_NAME, "summary.md"))}},
+                          if p.is_file() and not (p.parent == run and p.name in (MANIFEST_FILENAME, "summary.md"))}},
         indent=1) + "\n")
     depth = "../" * (len(run.resolve().relative_to(ROOT).parts))
     lines = ["# OIDF conformance run: lab conformance mode", "",
@@ -967,6 +964,7 @@ def main():
     run = sub.add_parser("run")
     run.add_argument("--plan", choices=sorted(PLANS), required=True)
     run.add_argument("--out", required=True)
+    run.add_argument("--suite-ca", required=True, help="Public TLS trust PEM from the pinned nginx container")
     run.add_argument("--lab-port", type=int, default=DEFAULT_LAB_PORT)
     run.set_defaults(func=cmd_run)
     summarize = sub.add_parser("summarize")
