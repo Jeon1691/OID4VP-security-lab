@@ -43,15 +43,22 @@ against the new source (every condition cited there can change between releases)
 ```sh
 cd tools/oidf-suite
 docker --context orbstack compose up -d          # pulls the pinned digests on first use
-curl -sk https://localhost:8443/api/currentuser  # [run] 200 {"sub":"developer",…,"isAdmin":true} once booted (10–25 s observed)
+# Export the public TLS certificate from the pinned container, not from the HTTPS socket.
+SUITE_CA="$(mktemp)"
+docker --context orbstack compose cp nginx:/etc/ssl/certs/nginx-selfsigned.crt "$SUITE_CA"
+curl --fail --silent --show-error --cacert "$SUITE_CA" https://localhost:8443/api/currentuser
 cd ../..                                         # the driver builds the lab itself (--features conformance --locked)
 RUN="evidence/oidf/$(date -u +%Y%m%dT%H%M%SZ)-$(git rev-parse --short HEAD)"
-python3 -I tools/oidf-suite/driver/run_plan.py run --plan c3 --out "$RUN/c3"   # starts and stops the lab itself
-python3 -I tools/oidf-suite/driver/run_plan.py run --plan c4 --out "$RUN/c4"   # export zip -> tools/oidf-suite/ (git-ignored)
+python3 -I tools/oidf-suite/driver/run_plan.py run --plan c3 --suite-ca "$SUITE_CA" --out "$RUN/c3"   # starts and stops the lab itself
+python3 -I tools/oidf-suite/driver/run_plan.py run --plan c4 --suite-ca "$SUITE_CA" --out "$RUN/c4"   # export zip -> tools/oidf-suite/ (git-ignored)
 python3 -I tools/oidf-suite/driver/run_plan.py summarize "$RUN"
-docker --context orbstack compose -f tools/oidf-suite/docker-compose.yml down   # removes containers and network; nothing persists
+docker --context orbstack compose -f tools/oidf-suite/docker-compose.yml down   # removes containers and network
+rm -f -- "$SUITE_CA"
 ```
 
+- **TLS trust.** The clients verify both the certificate and the `localhost` hostname using the
+  operator-supplied public trust PEM from the pinned local nginx instance. They never fetch the
+  trust PEM over an unverified connection. If the certificate changes, export it again.
 - **No login.** The server runs the `dev` Spring profile, which sets `fintechlabs.devmode=true`
   (`src/main/resources/application-dev.properties`). `DummyUserFilter` then authenticates every
   request as the admin `DEVMODE@developer.com` (`security/DummyUserFilter.java:62-83`), and
@@ -168,10 +175,10 @@ It verified nothing. Three switches make it wrong on purpose, to see how the sui
 
 ```sh
 uv run --with cryptography==46.0.3 python -I tools/oidf-suite/standin/standin.py \
-    --plan haip --out "evidence/local/standin/$(date -u +%Y%m%dT%H%M%SZ)" oid4vp-1final-verifier-happy-flow
+    --plan haip --suite-ca "$SUITE_CA" oid4vp-1final-verifier-happy-flow
 ```
 
-`--out` must be a new (or empty) directory; the stand-in refuses to overwrite an earlier run.
+The stand-in creates and prints a fresh private directory under `evidence/local/standin/` on every run.
 Its TLS handshakes run per connection under a 10 s deadline, so a stalled peer cannot block
 the suite's requests.
 
