@@ -82,6 +82,7 @@ SUITE_OPENER = None
 PLAIN_TEXT = "text/plain"
 JSON = "application/json"
 REQUEST_OBJECT = "application/oauth-authz-req+jwt"
+RESPONSE_MODE = "direct_post.jwt"
 
 
 # Load only the adjacent project helper, even under Python's isolated mode.
@@ -294,7 +295,7 @@ def request_object(pki, sid, nonce, state, enc_pub_jwk, client_id):
     claims = {
         "client_id": client_id,
         "response_type": "vp_token",
-        "response_mode": "direct_post.jwt",
+        "response_mode": RESPONSE_MODE,
         "response_uri": f"https://{HOST_ALIAS}:{STUB_PORT}/response/{sid}",
         "nonce": nonce,
         "state": state,
@@ -367,11 +368,11 @@ def main():
                   base64.b64encode(pki.iss_cert.public_bytes(serialization.Encoding.DER)).decode()]}}}
     if haip:
         plan_name = "oid4vp-1final-verifier-haip-test-plan"
-        variant = {"credential_format": "sd_jwt_vc", "response_mode": "direct_post.jwt"}
+        variant = {"credential_format": "sd_jwt_vc", "response_mode": RESPONSE_MODE}
     else:
         plan_name = "oid4vp-1final-verifier-test-plan"
         variant = {"vp_profile": "plain_vp", "credential_format": "sd_jwt_vc", "client_id_prefix": "x509_san_dns",
-                   "request_method": "request_uri_signed", "response_mode": "direct_post.jwt"}
+                   "request_method": "request_uri_signed", "response_mode": RESPONSE_MODE}
         config["client"]["client_id"] = HOST_ALIAS
     q = urllib.parse.urlencode({"planName": plan_name, "variant": json.dumps(variant)})
     plan_id = api("POST", f"/api/plan?{q}", config)["id"]

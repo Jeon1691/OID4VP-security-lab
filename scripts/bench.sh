@@ -37,6 +37,7 @@ for arg in "$@"; do
       echo "scripts/bench.sh sets ${arg%%=*} itself; use OUT_ROOT / BENCH_RUN_ID instead" >&2
       exit "$EXIT_BROKEN"
       ;;
+    *) ;; # Other runner flags pass through unchanged.
   esac
 done
 SHA="$(git rev-parse --short=12 HEAD 2>/dev/null || echo nogit)"

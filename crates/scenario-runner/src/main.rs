@@ -229,10 +229,12 @@ async fn run() -> Result<u8> {
         "transport": "HTTP/1.1 over 127.0.0.1, server and wallet simulator in one process",
         "worker_threads": std::thread::available_parallelism().map_or(0, std::num::NonZero::get),
     });
-    std::fs::create_dir_all(&args.out).context("output directory")?;
+    tokio::fs::create_dir_all(&args.out)
+        .await
+        .context("output directory")?;
     let mut text = serde_json::to_string_pretty(&run)?;
     text.push('\n');
-    std::fs::write(args.out.join("run.json"), text)?;
+    tokio::fs::write(args.out.join("run.json"), text).await?;
 
     let mut rows = http::run(&fixtures, p, &args.run_id, args.seed).await?;
     rows.extend(
@@ -248,7 +250,7 @@ async fn run() -> Result<u8> {
     evidence_report::write_json(&args.out.join("results.json"), &run, &rows)?;
     evidence_report::write_csv(&args.out.join("results.csv"), &rows)?;
     let summary = evidence_report::markdown_summary(&args.run_id, &rows);
-    std::fs::write(args.out.join("summary.md"), &summary)?;
+    tokio::fs::write(args.out.join("summary.md"), &summary).await?;
     let failed: Vec<_> = rows.iter().filter(|r| !r.invariant.holds()).collect();
     for row in &failed {
         eprintln!(
